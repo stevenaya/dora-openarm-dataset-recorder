@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import argparse
 from dataclasses import dataclass, field
 import datetime
 import copy
@@ -27,11 +26,12 @@ import pathlib
 import pyarrow as pa
 import pyarrow.parquet as pq
 import numpy as np
-import math
 from numpy.typing import ArrayLike
 import shutil
 import yaml
 
+from .config import load as load_settings
+from .source_time import SourceTime, to_ns
 from .state_spool import StateSpool
 
 
@@ -300,12 +300,10 @@ class DatasetWriter:
     _VERSION = "0.5.0"
     _RESERVED_ROOT_FIELDS = {"version", "episodes"}
 
-    def __init__(self, directory, name, metadata):
-        """Initialize variables."""
-        self._directory = directory
-        self._name = name
+    def __init__(self, dataset_dir, metadata):
+        """Open or create the dataset in the given dataset directory."""
         self._metadata = copy.deepcopy(metadata or {})
-        self._base_directory = self._directory / name
+        self._base_directory = pathlib.Path(dataset_dir)
         self._episode_results = []
         if self._base_directory.exists():
             existing = self._read_existing_metadata()
@@ -578,20 +576,20 @@ class FrequencyDetector:
                 return self.detect(next_input)
 
 
-def _collect_dynamic_metadata(metadata, args, node):
-    metadata["operation_type"] = args.operation_type
-    if args.operation_type == "teleop":
+def _collect_dynamic_metadata(metadata, settings, node):
+    metadata["operation_type"] = settings.operation_type
+    if settings.operation_type == "teleop":
         if "equipment" not in metadata:
             metadata["equipment"] = {}
         if "embodiments" not in metadata["equipment"]:
             metadata["equipment"]["embodiments"] = {}
         # equipment.leader.ker is filled at runtime from the KER node's
         # metadata reply (see main()'s "ker_metadata" handling).
-    elif args.operation_type == "rollout":
+    elif settings.operation_type == "rollout":
         if "model" not in metadata:
             metadata["model"] = {}
-        if args.docker_image:
-            metadata["model"]["docker_image"] = args.docker_image
+        if settings.docker_image:
+            metadata["model"]["docker_image"] = settings.docker_image
 
     metadata["frequencies"] = {
         "action": {
@@ -621,52 +619,22 @@ def _collect_dynamic_metadata(metadata, args, node):
 
 def main():
     """Collect data and record them."""
-    parser = argparse.ArgumentParser(description="Record data as OpenArm dataset")
-    parser.add_argument(
-        "--directory",
-        default=os.getenv("DIRECTORY", os.getcwd()),
-        help="The output directory",
-        type=pathlib.Path,
-    )
-    parser.add_argument(
-        "--docker-image",
-        default=os.getenv("DOCKER_IMAGE", os.getenv("IMAGE")),
-        help="The Docker image used for this rollout",
-        type=str,
-    )
-    parser.add_argument(
-        "--metadata-file",
-        default=os.getenv("METADATA_FILE"),
-        help="The metadata file",
-        type=pathlib.Path,
-    )
-    parser.add_argument(
-        "--name",
-        default=os.getenv("NAME", "dataset"),
-        help="The dataset name",
-        type=str,
-    )
-    parser.add_argument(
-        "--operation-type",
-        choices=["teleop", "rollout"],
-        default=os.getenv("OPERATION_TYPE", "teleop"),
-        help="The operation type",
-        type=str,
-    )
-    args = parser.parse_args()
+    settings = load_settings()
 
     node = dora.Node()
-    if args.metadata_file is None:
+    if settings.metadata_file is None:
         metadata = {}
     else:
-        with open(args.metadata_file, encoding="utf-8") as f:
+        with open(settings.metadata_file, encoding="utf-8") as f:
             metadata = yaml.safe_load(f) or {}
-    _collect_dynamic_metadata(metadata, args, node)
-    dataset_writer = DatasetWriter(args.directory, args.name, metadata)
+    _collect_dynamic_metadata(metadata, settings, node)
+    dataset_writer = DatasetWriter(settings.dataset_dir, metadata)
     episode = None
     episode_writer = None
     last_action_timestamps = {}
-    arm_observation_timestamp_key = None
+    # Camera frames and arm observations take their timestamp from the rule
+    # shared with the observer (see source_time.py).
+    source_time = SourceTime()
 
     for event in node:
         if event["type"] != "INPUT":
@@ -780,33 +748,24 @@ def main():
                 )
             continue
 
-        timestamp_key = "timestamp"
-        if event_id in {"arm_right_action", "arm_left_action"}:
-            if "dispatch_timestamp" in event["metadata"]:
-                timestamp_key = "dispatch_timestamp"
-        elif event_id in ("arm_right_observation", "arm_left_observation"):
-            if arm_observation_timestamp_key is None:
-                arm_observation_timestamp_key = (
-                    "observation_timestamp"
-                    if "observation_timestamp" in event["metadata"]
-                    else "timestamp"
-                )
-                print(
-                    f"Arm observation timestamp field: {arm_observation_timestamp_key}",
-                    flush=True,
-                )
-            timestamp_key = arm_observation_timestamp_key
-            if timestamp_key not in event["metadata"]:
-                raise ValueError(
-                    f"{event_id} is missing locked timestamp field {timestamp_key!r}"
-                )
+        timestamp = None
+        if event_id in ("arm_right_observation", "arm_left_observation"):
+            # Evaluated for every sample, also while not recording: the first
+            # one selects the timestamp field for the process lifetime.
+            timestamp = source_time.joint_state(event_id, event["metadata"])
 
         if episode is None:
             continue
-        timestamp = event["metadata"][timestamp_key]
-        if isinstance(timestamp, datetime.datetime):
-            # Added by dora-rs automatically.
-            timestamp = math.ceil(timestamp.timestamp() * 1_000_000_000)
+        if timestamp is None:
+            if event_id.startswith("camera_"):
+                timestamp = source_time.camera(event["metadata"])
+            elif (
+                event_id in {"arm_right_action", "arm_left_action"}
+                and "dispatch_timestamp" in event["metadata"]
+            ):
+                timestamp = to_ns(event["metadata"]["dispatch_timestamp"])
+            else:
+                timestamp = to_ns(event["metadata"]["timestamp"])
         if event_id in {"arm_right_action", "arm_left_action"}:
             if last_action_timestamps.get(event_id) == timestamp:
                 continue

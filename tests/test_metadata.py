@@ -32,7 +32,7 @@ def _read_metadata(tmp_path):
 
 
 def test_runtime_metadata_and_episode_fields_are_written(tmp_path):
-    writer = DatasetWriter(tmp_path, "dataset", {"tasks": [{"name": "pick"}]})
+    writer = DatasetWriter(tmp_path / "dataset", {"tasks": [{"name": "pick"}]})
     writer.update_metadata(
         {
             "dataset": {
@@ -79,14 +79,14 @@ def test_runtime_metadata_and_episode_fields_are_written(tmp_path):
 
 def test_existing_runtime_metadata_is_preserved_and_patchable(tmp_path):
     initial = {"tasks": [{"name": "pick"}]}
-    writer = DatasetWriter(tmp_path, "dataset", initial)
+    writer = DatasetWriter(tmp_path / "dataset", initial)
     writer.update_metadata(
         {"dataset": {"evaluation": {"checkpoint": {"path": "first"}}}}
     )
     episode = Episode(number=2, metadata={"source": "rollout"})
     writer.finish_episode(episode)
 
-    resumed = DatasetWriter(tmp_path, "dataset", initial)
+    resumed = DatasetWriter(tmp_path / "dataset", initial)
     resumed.update_metadata(
         {"dataset": {"evaluation": {"checkpoint": {"description": "candidate A"}}}}
     )
@@ -112,7 +112,7 @@ def test_existing_nested_runtime_fields_do_not_break_resume(tmp_path):
         "equipment": {"leader": {"id": "OpenArm"}},
         "frequencies": {"action": {"arms": {}}},
     }
-    writer = DatasetWriter(tmp_path, "dataset", initial)
+    writer = DatasetWriter(tmp_path / "dataset", initial)
     writer.update_metadata(
         {
             "dataset": {
@@ -122,7 +122,7 @@ def test_existing_nested_runtime_fields_do_not_break_resume(tmp_path):
         }
     )
 
-    resumed = DatasetWriter(tmp_path, "dataset", initial)
+    resumed = DatasetWriter(tmp_path / "dataset", initial)
     resumed.update_metadata({})
     metadata = _read_metadata(tmp_path)
     assert metadata["equipment"]["leader"]["firmware_version"] == "1.2.3"
@@ -130,7 +130,7 @@ def test_existing_nested_runtime_fields_do_not_break_resume(tmp_path):
 
 
 def test_historical_episode_patch_is_rejected(tmp_path):
-    writer = DatasetWriter(tmp_path, "dataset", {})
+    writer = DatasetWriter(tmp_path / "dataset", {})
     with pytest.raises(ValueError, match="no longer supported"):
         writer.update_metadata({"episodes": [{"id": "8", "note": "old"}]})
     with pytest.raises(ValueError, match="no longer supported"):
@@ -139,7 +139,7 @@ def test_historical_episode_patch_is_rejected(tmp_path):
 
 def test_invalid_metadata_payload_is_transactional(tmp_path):
     """Validation failures must not leak a partial dataset update into memory."""
-    writer = DatasetWriter(tmp_path, "dataset", {})
+    writer = DatasetWriter(tmp_path / "dataset", {})
     with pytest.raises(ValueError, match="must be an object"):
         writer.update_metadata(
             {
@@ -152,7 +152,7 @@ def test_invalid_metadata_payload_is_transactional(tmp_path):
 
 
 def test_metadata_write_failure_rolls_back_memory(tmp_path, monkeypatch):
-    writer = DatasetWriter(tmp_path, "dataset", {"location": "Lab"})
+    writer = DatasetWriter(tmp_path / "dataset", {"location": "Lab"})
 
     def fail_write():
         raise OSError("disk full")
@@ -165,7 +165,7 @@ def test_metadata_write_failure_rolls_back_memory(tmp_path, monkeypatch):
 
 
 def test_episode_is_published_only_when_metadata_is_committed(tmp_path):
-    writer = DatasetWriter(tmp_path, "dataset", {})
+    writer = DatasetWriter(tmp_path / "dataset", {})
     episode = Episode(number=3, success=True)
     episode_writer = writer.create_episode_writer(episode)
     partial = tmp_path / "dataset" / "episodes" / ".partial-3"
@@ -179,12 +179,12 @@ def test_episode_is_published_only_when_metadata_is_committed(tmp_path):
     assert final.is_dir()
     assert _read_metadata(tmp_path)["episodes"][0]["id"] == "3"
 
-    DatasetWriter(tmp_path, "dataset", {})
+    DatasetWriter(tmp_path / "dataset", {})
     assert final.is_dir()
 
 
 def test_metadata_failure_rolls_published_episode_back(tmp_path, monkeypatch):
-    writer = DatasetWriter(tmp_path, "dataset", {})
+    writer = DatasetWriter(tmp_path / "dataset", {})
     episode = Episode(number=4)
     episode_writer = writer.create_episode_writer(episode)
 
@@ -201,13 +201,13 @@ def test_metadata_failure_rolls_published_episode_back(tmp_path, monkeypatch):
 
 
 def test_interrupted_partial_episode_is_quarantined_on_resume(tmp_path):
-    writer = DatasetWriter(tmp_path, "dataset", {})
+    writer = DatasetWriter(tmp_path / "dataset", {})
     writer.update_metadata({})
     partial = tmp_path / "dataset" / "episodes" / ".partial-9"
     partial.mkdir(parents=True)
     (partial / "frame.jpeg").write_bytes(b"frame")
 
-    DatasetWriter(tmp_path, "dataset", {})
+    DatasetWriter(tmp_path / "dataset", {})
 
     assert not partial.exists()
     quarantined = list((tmp_path / "dataset" / "orphaned").glob(".partial-9.*"))
@@ -216,13 +216,13 @@ def test_interrupted_partial_episode_is_quarantined_on_resume(tmp_path):
 
 
 def test_published_episode_without_metadata_is_quarantined_on_resume(tmp_path):
-    writer = DatasetWriter(tmp_path, "dataset", {})
+    writer = DatasetWriter(tmp_path / "dataset", {})
     writer.update_metadata({})
     orphan = tmp_path / "dataset" / "episodes" / "9"
     orphan.mkdir(parents=True)
     (orphan / "state.parquet").write_bytes(b"data")
 
-    DatasetWriter(tmp_path, "dataset", {})
+    DatasetWriter(tmp_path / "dataset", {})
 
     assert not orphan.exists()
     quarantined = list((tmp_path / "dataset" / "orphaned").glob("9.*"))
@@ -231,7 +231,7 @@ def test_published_episode_without_metadata_is_quarantined_on_resume(tmp_path):
 
 
 def test_policy_chunks_and_action_chunk_ids_are_written(tmp_path):
-    writer = DatasetWriter(tmp_path, "dataset", {})
+    writer = DatasetWriter(tmp_path / "dataset", {})
     episode = Episode(number=1, attempt_id="attempt-1")
     episode.right_action_timestamps = [10, 20]
     episode.right_actions = [

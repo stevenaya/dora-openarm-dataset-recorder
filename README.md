@@ -2,7 +2,31 @@
 
 A [Dora](https://dora-rs.ai/) node that records data as an OpenArm dataset.
 
+## Settings
+
+All settings come from one environment variable, `RECORDER`, holding a JSON
+object. There are no command-line flags and no per-setting environment
+variables. An unknown key, a wrong type (values are not converted) or a
+missing `dataset_dir` stops the node at startup with an error that names
+`RECORDER` and the key.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `dataset_dir` | str | required | The dataset directory itself; `metadata.yaml` and `episodes/` are written directly in it. Created with its parents if missing |
+| `metadata_file` | str or null | `null` | YAML file read as the initial dataset metadata |
+| `operation_type` | `"teleop"` or `"rollout"` | `"teleop"` | Recorded operation type |
+| `docker_image` | str or null | `null` | Stored as `model.docker_image` for rollouts |
+
+```sh
+export RECORDER='{"dataset_dir": "/data/run/dataset", "operation_type": "rollout"}'
+```
+
 ## Timestamps
+
+The timestamp of camera frames and arm observations is computed by
+`source_time.py`, which is byte-identical in `dora-openarm-observer`. The
+observer reports the same value as the source time of the samples it hands to
+the policy, so the two can be matched exactly.
 
 The first left/right arm observation selects `observation_timestamp` if present,
 otherwise `timestamp`, for both arms for the process lifetime, even before

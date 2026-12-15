@@ -82,26 +82,21 @@ The recorder therefore permits at most one active episode at a time.
 
 ## 3. Startup Configuration
 
-Every command-line option can also be supplied through an environment variable:
+All settings come from the `RECORDER` environment variable, a JSON object
+validated at startup (unknown keys and wrong types are errors). There are no
+command-line options:
 
-| Option | Environment variable | Default | Meaning |
-| --- | --- | --- | --- |
-| `--directory` | `DIRECTORY` | Current working directory | Parent directory of the dataset |
-| `--name` | `NAME` | `dataset` | Dataset directory name |
-| `--metadata-file` | `METADATA_FILE` | None | Initial metadata template |
-| `--operation-type` | `OPERATION_TYPE` | `teleop` | `teleop` or `rollout` |
-| `--docker-image` | `DOCKER_IMAGE` / `IMAGE` | None | Model image information for rollout collection |
-
-The final dataset path is:
-
-```text
-<DIRECTORY>/<NAME>
-```
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `dataset_dir` | Required | The dataset directory itself |
+| `metadata_file` | None | Initial metadata template |
+| `operation_type` | `teleop` | `teleop` or `rollout` |
+| `docker_image` | None | Model image information for rollout collection |
 
 Startup proceeds in this order:
 
-1. Create the Dora node.
-2. Read `METADATA_FILE`; an empty file is treated as `{}`.
+1. Read and validate `RECORDER`, then create the Dora node.
+2. Read `metadata_file`; an empty file is treated as `{}`.
 3. Add dynamic metadata, including the operation type, model or equipment
    placeholders, and nominal frequencies.
 4. Create `DatasetWriter` and load an existing `metadata.yaml`, if present.
@@ -496,7 +491,7 @@ This update does not require an active episode and immediately rewrites
 Standard dataset layout:
 
 ```text
-<DIRECTORY>/<NAME>/
+<dataset_dir>/
 |-- metadata.yaml
 |-- episodes/
 |   |-- 0/
@@ -898,8 +893,7 @@ recorder responsible for control, synchronization, and data cleaning.
 ```yaml
 - id: recorder
   path: dora-openarm-dataset-recorder
-  env:
-    OPERATION_TYPE: rollout
+  # Launch with RECORDER='{"dataset_dir": "...", "operation_type": "rollout"}'
   inputs:
     command:
       source: evaluation-ui/recorder_command
@@ -919,8 +913,7 @@ recorder responsible for control, synchronization, and data cleaning.
 ```yaml
 - id: recorder
   path: dora-openarm-dataset-recorder
-  env:
-    OPERATION_TYPE: teleop
+  # Launch with RECORDER='{"dataset_dir": "..."}' (operation_type defaults to teleop)
   inputs:
     command:
       source: ui/command

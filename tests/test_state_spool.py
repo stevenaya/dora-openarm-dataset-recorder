@@ -13,7 +13,7 @@ from dora_openarm_dataset_recorder.state_spool import StateSpool
 
 
 def make_writer(tmp_path):
-    dataset = DatasetWriter(tmp_path, "dataset", {})
+    dataset = DatasetWriter(tmp_path / "dataset", {})
     episode = Episode(number=0)
     return dataset, episode, dataset.create_episode_writer(episode)
 
