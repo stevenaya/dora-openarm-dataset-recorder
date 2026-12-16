@@ -334,29 +334,10 @@ def test_locked_arm_field_does_not_affect_other_inputs(run_events):
     assert (episode / "cameras" / "head" / f"{MESSAGE_NS}.jpg").is_file()
 
 
-def test_policy_chunk_ignores_unknown_and_list_valued_metadata(run_events):
-    """The policy node may add keys; only the ones the recorder reads matter."""
-    start = command("start")
-    start["metadata"]["episode_attempt_id"] = "attempt-1"
-    chunk = pa.array([[0.5, 1.5], [2.5, 3.5]], type=pa.list_(pa.float32()))
+def test_arm_action_ignores_unknown_and_list_valued_metadata(run_events):
+    """The executor may add keys; only the ones the recorder reads matter."""
     events = [
-        start,
-        {
-            "type": "INPUT",
-            "id": "policy_chunk",
-            "value": chunk,
-            "metadata": {
-                "timestamp": MESSAGE_DATETIME,
-                "chunk_id": "chunk-a",
-                "episode_number": 0,
-                "episode_attempt_id": "attempt-1",
-                "generated_timestamp_ns": MESSAGE_NS,
-                "interval": 33_333_333,
-                "row_timestamps_ns": [MESSAGE_NS + 1, MESSAGE_NS + 2],
-                "takeover_timestamp_ns": MESSAGE_NS + 1,
-                "some_future_key": ["a", "b"],
-            },
-        },
+        command("start"),
         {
             "type": "INPUT",
             "id": "arm_right_action",
@@ -373,29 +354,6 @@ def test_policy_chunk_ignores_unknown_and_list_valued_metadata(run_events):
         command("success"),
     ]
     episode = run_events(events) / "0"
-
-    chunks = pq.read_table(episode / "policy" / "chunks.parquet")
-    assert chunks.column_names == [
-        "chunk_id",
-        "episode_number",
-        "episode_attempt_id",
-        "generated_timestamp_ns",
-        "interval_ns",
-        "chunk_received",
-        "executor_received_timestamp_ns",
-        "blended_chunk_id",
-        "blend_policy_points",
-    ]
-    assert chunks["chunk_id"].to_pylist() == ["chunk-a"]
-    assert chunks["episode_attempt_id"].to_pylist() == ["attempt-1"]
-    assert chunks["generated_timestamp_ns"].cast(pa.int64()).to_pylist() == [
-        MESSAGE_NS
-    ]
-    assert chunks["interval_ns"].to_pylist() == [33_333_333]
-    assert chunks["chunk_received"].to_pylist() == [[[0.5, 1.5], [2.5, 3.5]]]
-    assert chunks["executor_received_timestamp_ns"].cast(pa.int64()).to_pylist() == [
-        MESSAGE_NS + 3
-    ]
 
     actions = pq.read_table(episode / "action" / "arms" / "right" / "state.parquet")
     assert actions.column_names == ["timestamp", "qpos", "chunk_id", "blended_chunk_id"]

@@ -1,7 +1,7 @@
 # OpenArm Dataset Recorder Architecture and Data Format
 
 This document describes the current implementation of
-`dora-openarm-dataset-recorder` 0.5.0. It covers runtime responsibilities,
+`dora-openarm-dataset-recorder` (data format 0.6.0). It covers runtime responsibilities,
 the episode lifecycle, the Dora event protocol, persistence and recovery,
 metadata ownership, Parquet schemas, and the protection boundaries that the
 implementation does and does not provide.
@@ -9,8 +9,10 @@ implementation does and does not provide.
 Relevant implementation files:
 
 - [`main.py`](../src/dora_openarm_dataset_recorder/main.py)
+- [`table_spool.py`](../src/dora_openarm_dataset_recorder/table_spool.py)
 - [`migrate_eval_metadata.py`](../src/dora_openarm_dataset_recorder/migrate_eval_metadata.py)
 - [`test_metadata.py`](../tests/test_metadata.py)
+- [`test_tables.py`](../tests/test_tables.py)
 - [`test_migrate_eval_metadata.py`](../tests/test_migrate_eval_metadata.py)
 - [`test_frequency_detector.py`](../tests/test_frequency_detector.py)
 
@@ -40,7 +42,7 @@ The overall data path is:
 ```text
 UI command ----------------------+
 arm/lifter/camera events --------+--> main event loop --> Episode buffer
-optional policy_chunk -----------+                          |
+optional table_<name> -----------+                          |
 optional ker_metadata -----------+                          v
                                                     EpisodeWriter
                                                          |
@@ -128,16 +130,12 @@ following exact names and prefixes:
 | `elevation_action` | Optional | Lifter action | `timestamp` |
 | `elevation_observation` | Optional | Lifter observation | `timestamp` |
 | `camera_*` | Optional | Encoded image | `timestamp`, `encoding` |
-| `policy_chunk` | Optional | Raw policy action chunk | `episode_attempt_id`, `interval`, and related fields |
+| `table_<name>` | Optional | One row of `tables/<name>.parquet` per message | Optional `episode_attempt_id` |
 | `ker_metadata` | Optional | KER leader firmware and hardware information | No additional requirement |
 
 A dataflow may declare only the inputs it actually uses. In particular, a pure
-teleoperation collection flow may omit `policy_chunk` entirely. Omitting it does
+teleoperation collection flow declares no `table_*` input. Omitting them does
 not affect action, observation, camera, or episode lifecycle recording.
-
-If a dataflow retains `policy_chunk: policy-server/actions`, the referenced node
-and output must exist in that dataflow. A missing source is a dataflow wiring
-error, not a recorder requirement for the optional input.
 
 ### 4.2 Command Representation
 
@@ -315,12 +313,12 @@ partially initialized active episode.
 
 Different streams use different storage strategies:
 
-- Arm, lifter, and policy-chunk data are buffered in Python lists or mappings
-  on `Episode`.
+- Arm, lifter, and table rows are staged in bounded batches below
+  `.partial-<id>/.state-spool/`.
 - Camera images are written into the partial directory as they arrive.
 - Dataset metadata patches may be persisted independently while an episode is
   active.
-- Policy chunks unrelated to the active episode are ignored.
+- A message that names another episode attempt is ignored (section 6.4).
 
 When `episode is None`, ordinary action, observation, and camera events are
 ignored and do not update the deduplication cache. `command` and `ker_metadata`
@@ -385,9 +383,8 @@ A timestamp in an output file is the timestamp attached to the corresponding
 input event. It does not guarantee that a physical action had finished
 executing at that time.
 
-Policy chunks use `generated_timestamp_ns`; they fall back to `timestamp`, and
-the column is null if both are missing. Policy chunks still require `interval`
-in their event metadata.
+Table inputs have no recorder timestamp: a table holds exactly the fields of
+its messages, so any time a reader needs must be one of those fields.
 
 ### 6.2 Action Deduplication
 
@@ -410,7 +407,7 @@ This is not a global set of seen timestamps. The sequence `10, 11, 10` records
 all three values. Its purpose is to remove duplicate latest-command snapshots,
 not to reorder or clean out-of-order events.
 
-Observation, camera, lifter, and policy-chunk events do not use this
+Observation, camera, lifter, and table events do not use this
 deduplication rule.
 
 ### 6.3 Arm Value Compatibility
@@ -425,49 +422,51 @@ If a `StructArray` contains `new_position`, the main loop extracts that field
 first. This supports nodes whose output wraps both a command envelope and the
 final position. All motion values are ultimately converted to `float32` lists.
 
-### 6.4 Associating Policy Chunks with Execution Data
+### 6.4 Episode Membership and Table Inputs
 
-A policy server may emit a chunk such as:
-
-```text
-policy_chunk metadata:
-  chunk_id
-  episode_number
-  episode_attempt_id
-  generated_timestamp_ns or timestamp
-  interval
-
-policy_chunk value:
-  [action_0, action_1, ...]
-```
-
-The recorder accepts the chunk only when:
+One rule decides whether a data message is recorded, for every data input:
 
 ```text
-event.episode_attempt_id == active_episode.attempt_id
+no episode is active                                   -> drop
+message and episode both carry episode_attempt_id,
+  and the two differ                                   -> drop
+otherwise                                              -> record
 ```
 
-A mismatch is silently dropped so a delayed policy response from the previous
-episode cannot enter the new episode. For compatibility with generic legacy
-callers that supply no identity, two `None` values still compare equal.
+Arm, lifter, and camera messages normally carry no attempt ID, so they belong
+to whichever episode is active when they arrive. A sender whose messages can
+arrive late (a policy node answering after the episode ended, an executor
+acknowledging a chunk of the previous episode) puts `episode_attempt_id` in the
+event metadata, and such a message never enters another episode.
 
-An arm action carrying the same `chunk_id` may also provide optional execution
-fields:
+Every input named `table_<name>` is a table input. The recorder does not know
+what the rows mean:
 
-- `executor_received_timestamp_ns`
-- `blended_chunk_id`
-- `blend_policy_points`
+- One message is one row. Its value must be a struct array of length one;
+  anything else raises an error.
+- The columns are exactly the fields of the messages, with their Arrow types,
+  in order of first appearance. The recorder adds, renames, and removes
+  nothing; `episode_attempt_id` in the event metadata is used for membership
+  only and is not stored.
+- A field that first appears in a later message is null in the earlier rows. A
+  field missing from a message is null in that row. A null-typed field (the
+  sender had only `None`) takes its type from the first typed message.
+- A field whose type changes within an episode raises an error and stops the
+  recorder, as a changed state schema does.
+- Rows are staged in batches of 64 and assembled into
+  `episodes/<id>/tables/<name>.parquet` at completion. No `tables/` directory
+  is created for an episode without table messages, and a cancelled episode
+  leaves none.
 
-At episode completion, each policy record is joined with those execution fields
-by `chunk_id`. If multiple actions provide the same field for one chunk, the
-last received value wins. If no matching action exists, execution fields remain
-null.
+The standard rollout dataflow connects two tables:
 
-For pure teleoperation data with no policy chunks or chunk IDs:
+| Input | File | One row per |
+| --- | --- | --- |
+| `table_policy_requests` | `tables/policy_requests.parquet` | Model reply accepted by the policy node |
+| `table_executor_receipts` | `tables/executor_receipts.parquet` | Executor receipt (adopted, rejected, completed) |
 
-- `policy/chunks.parquet` is not created.
-- Arm actions are still recorded normally.
-- The chunk columns in action Parquet files exist but contain null values.
+Their columns are defined by the policy node and the actions executor. Rows of
+the two tables and the action rows are joined by `chunk_id`.
 
 ### 6.5 KER Metadata
 
@@ -509,7 +508,9 @@ Standard dataset layout:
 |   |   |   |-- ceiling/<timestamp>.jpeg
 |   |   |   |-- head_left/<timestamp>.jpeg
 |   |   |   `-- wrist_right/<timestamp>.jpeg
-|   |   `-- policy/chunks.parquet
+|   |   `-- tables/
+|   |       |-- executor_receipts.parquet
+|   |       `-- policy_requests.parquet
 |   `-- 1/
 `-- orphaned/
     |-- .partial-2.<timestamp>/
@@ -517,14 +518,15 @@ Standard dataset layout:
 ```
 
 Parquet files and camera subdirectories are created only for streams that
-actually produced data. `policy/chunks.parquet` is also optional.
+actually produced data. `tables/` exists only when a table input delivered a
+row during the episode.
 
 During collection, the directory is named `.partial-<id>`. Completion uses
 `os.replace` to rename the entire directory to its numeric episode ID. The
 partial and final directories share the same `episodes/` parent, avoiding a
 cross-filesystem move.
 
-## 8. Data Format 0.5.0
+## 8. Data Format 0.6.0
 
 ### 8.1 Arm Action
 
@@ -545,8 +547,15 @@ episodes/<id>/action/arms/<left|right>/state.parquet
 | `blended_chunk_id` | `string` | Yes | Previous chunk associated through blending |
 
 Only supported motion fields actually present in the input are written. Action
-files produced by the standard 0.5.0 runtime always include the two nullable
+files produced by the standard runtime since 0.5.0 always include the two nullable
 chunk columns; teleoperation actions usually contain null in every row.
+
+An action file is a sample of the commands, not a log of every one. The arm
+driver publishes its latest dispatched command once per state request, so two
+commands dispatched between two requests leave only the second in the file
+(about 9% of a 250 Hz command stream in a measured rollout). The motors did
+receive the missing commands. The full commanded trajectory is the plan in the
+`adopted` rows of `tables/executor_receipts.parquet`.
 
 ### 8.2 Arm Observation
 
@@ -573,28 +582,16 @@ episodes/<id>/obs/lifter/elevation.parquet
 | `timestamp` | `timestamp[ns]` | Dora event timestamp |
 | `value` | `list<float32>` | Elevation value |
 
-### 8.4 Policy Chunks
+### 8.4 Tables
 
 Path:
 
 ```text
-episodes/<id>/policy/chunks.parquet
+episodes/<id>/tables/<name>.parquet
 ```
 
-| Column | Arrow type | Nullable | Source |
-| --- | --- | --- | --- |
-| `chunk_id` | `string` | Yes | Policy event metadata |
-| `episode_number` | `int64` | Yes | Event metadata, falling back to the active episode |
-| `episode_attempt_id` | `string` | Yes | Policy event metadata |
-| `generated_timestamp_ns` | `timestamp[ns]` | Yes | `generated_timestamp_ns` or `timestamp` |
-| `interval_ns` | `int64` | No | Policy event metadata `interval` |
-| `chunk_received` | `list<list<float32>>` | No | Policy event value |
-| `executor_received_timestamp_ns` | `timestamp[ns]` | Yes | Matching action metadata |
-| `blended_chunk_id` | `string` | Yes | Matching action metadata |
-| `blend_policy_points` | `int32` | Yes | Matching action metadata |
-
-`interval_ns` is copied directly from upstream `interval` metadata. The recorder
-does not convert its unit, so upstream must provide nanoseconds.
+The schema is whatever the `table_<name>` messages carried (section 6.4); the
+recorder defines no column.
 
 ### 8.5 Camera Images
 
@@ -609,19 +606,18 @@ Arrow buffer directly, and the extension comes from event metadata
 `encoding`. Images are written into the partial directory during collection,
 so they do not all need to remain in memory.
 
-### 8.6 Compatibility with 0.4.0
+### 8.6 Compatibility with Earlier Versions
 
-Version 0.5.0 adds:
+Version 0.6.0 replaces `policy/chunks.parquet` with `tables/`. Version 0.5.0
+added the nullable `chunk_id` and `blended_chunk_id` columns of arm action
+files and the optional `policy/chunks.parquet`.
 
-- Nullable `chunk_id` in arm action files.
-- Nullable `blended_chunk_id` in arm action files.
-- Optional `policy/chunks.parquet`.
+The recorder does not rewrite existing episodes. A single dataset may therefore
+contain:
 
-The recorder does not rewrite existing 0.4.0 episodes. A single dataset may
-therefore contain both:
-
-- Old action files without chunk columns.
-- New action files with chunk columns whose values may all be null.
+- 0.4.0 action files without chunk columns.
+- 0.5.0 episodes with `policy/chunks.parquet` and no `tables/`.
+- 0.6.0 episodes with `tables/` and no `policy/`.
 
 Downstream readers must materialize missing columns as null rather than assume
 that every Parquet file in one dataset has an identical physical schema. This
@@ -632,7 +628,7 @@ repository writes data but does not provide a unified compatibility reader.
 ### 9.1 Example
 
 ```yaml
-version: 0.5.0
+version: 0.6.0
 location: Lab
 operator: Tester
 operation_type: rollout
@@ -752,8 +748,8 @@ measured event-arrival frequencies. If an action passes through a mux that has
 no upstream `tick/request_*` input to follow, derivation returns no value and
 that frequency is omitted. Data events are still recorded one by one.
 
-`policy_chunk` is not represented in the arm or camera frequency fields, so
-connecting or omitting it has no effect on this metadata.
+Table inputs are not represented in the arm or camera frequency fields, so
+connecting or omitting them has no effect on this metadata.
 
 ## 11. Protection and Recovery
 
@@ -767,18 +763,17 @@ Episode creation checks all of the following:
 
 Any conflict fails `start`; existing data is never overwritten.
 
-### 11.2 Policy Attempt Isolation
+### 11.2 Attempt Isolation
 
-An active episode retains the `episode_attempt_id` supplied at `start`. Only a
-`policy_chunk` with exactly the same attempt ID is added to that episode. The
-main purpose is to keep asynchronous policy responses from crossing an episode
-boundary.
+An active episode retains the `episode_attempt_id` supplied at `start`. A data
+message that carries a different attempt ID is dropped, whatever its input
+(section 6.4). The main purpose is to keep asynchronous policy and executor
+messages from crossing an episode boundary.
 
-Strict identity filtering currently applies only to policy chunks. Arm actions,
-observations, lifter data, and cameras are assigned according to whichever
-episode is active when the event arrives; they do not check attempt IDs. This is
-an intentional small-scope boundary and must not be interpreted as end-to-end
-identity isolation for every stream.
+Arm actions, observations, lifter data, and cameras normally carry no attempt
+ID and are assigned to whichever episode is active when the event arrives. The
+rule must not be interpreted as end-to-end identity isolation for streams that
+do not name their attempt.
 
 ### 11.3 Ordinary Python Exceptions
 
@@ -856,14 +851,15 @@ Migration rules:
 9. After success, `eval_metadata.yaml` is renamed as an archive.
 
 The migration utility does not rewrite episode Parquet files and does not
-upgrade metadata version to 0.5.0 itself. A subsequent write by the 0.5.0
+upgrade the metadata version itself. A subsequent write by the current
 recorder maintains the current recorder format version.
 
 ## 13. Explicit Non-Guarantees
 
 To keep the recorder focused, the current implementation does not:
 
-- Filter action, observation, or camera streams by attempt ID.
+- Filter streams that carry no attempt ID by episode identity.
+- Record every dispatched arm command (section 8.1).
 - Resample, interpolate, sort, or synchronize clocks across streams.
 - Verify physical execution of an action.
 - Implement a database-style transaction or write-ahead log for the full
@@ -873,13 +869,10 @@ To keep the recorder focused, the current implementation does not:
 - Define a fixed schema for every extensible metadata field.
 - Guarantee that nominal dataflow frequency equals actual arrival frequency.
 
-Arm, lifter, and policy data remain in memory until episode completion, so a
-very long episode consumes memory in proportion to its sample count. Camera
-data is written directly to the partial directory and does not have the same
-growth pattern. If the process is killed before normal completion, in-memory
-motion and policy data cannot be recovered; the partial directory normally
-contains only camera files already written, or files produced during a
-partially completed finish operation.
+Arm, lifter, and table rows are staged on disk in bounded batches and
+assembled at completion; camera data is written directly to the partial
+directory. If the process is killed before normal completion, the partial
+directory is quarantined as it is and its staged batches are not assembled.
 
 These boundaries are explicit, not implied guarantees. When stronger behavior
 is required, first identify the concrete failure mode, then add the smallest
@@ -902,7 +895,8 @@ recorder responsible for control, synchronization, and data cleaning.
     arm_right_observation: arm-right/state
     arm_left_action: arm-left/commanded_position
     arm_left_observation: arm-left/state
-    policy_chunk: policy-server/actions
+    table_policy_requests: policy-server/record
+    table_executor_receipts: actions-executor/receipt
     camera_ceiling: camera-ceiling/image
   outputs:
     - result
@@ -927,8 +921,8 @@ recorder responsible for control, synchronization, and data cleaning.
     - result
 ```
 
-A teleoperation flow does not need a placeholder policy node and does not need
-to send empty chunks to the recorder. Omit the `policy_chunk` input directly.
+A teleoperation flow does not need a placeholder policy node. Declare no
+`table_*` input; the dataset then has no `tables/` directory.
 
 ## 15. Test Coverage Priorities
 
@@ -940,7 +934,8 @@ Current tests cover:
 - In-memory rollback after metadata write failure.
 - Directory rollback after episode publication failure.
 - Startup isolation of partial and unregistered final directories.
-- Version 0.5.0 action chunk columns and policy-chunk files.
+- Action chunk columns.
+- Table inputs: message-defined columns, episode membership, type changes.
 - Strict JSON-object parsing for command payloads.
 - Legacy evaluation metadata merge, backup, archive, and dry-run behavior.
 - Nominal frequency derivation through Dora timer paths.

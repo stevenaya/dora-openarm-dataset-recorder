@@ -33,6 +33,7 @@ import yaml
 from .config import load as load_settings
 from .source_time import SourceTime, to_ns
 from .state_spool import StateSpool
+from .table_spool import TableSpool
 
 
 @dataclass
@@ -61,8 +62,6 @@ class Episode:
     elevation_actions: ArrayLike = field(default_factory=list)
     elevation_observation_timestamps: ArrayLike = field(default_factory=list)
     elevation_observations: ArrayLike = field(default_factory=list)
-    policy_chunks: list[dict] = field(default_factory=list)
-    chunk_execution: dict[str, dict] = field(default_factory=dict)
 
 
 def extract_values(value: pa.Array, key: str) -> np.ndarray:
@@ -85,6 +84,7 @@ class EpisodeWriter:
         self._base_directory.mkdir(parents=True)
         self._published = False
         self._state_spools = {}
+        self._table_spools = {}
 
     def write_state(self, event_id, value, timestamp, metadata):
         """Copy small state values out of Dora and stage bounded disk batches."""
@@ -129,6 +129,16 @@ class EpisodeWriter:
         elif schema != spool.schema:
             raise ValueError(f"State schema changed during an episode: {event_id}")
         spool.append(row)
+
+    def write_table_row(self, name, value):
+        """Add one message of a ``table_<name>`` input to ``tables/<name>.parquet``."""
+        spool = self._table_spools.get(name)
+        if spool is None:
+            spool = TableSpool(
+                self._base_directory / ".state-spool" / f"table_{name}", name
+            )
+            self._table_spools[name] = spool
+        spool.append(value)
 
     def write_camera_image(self, name, image, timestamp, format):
         """Write an image from a camera."""
@@ -184,10 +194,10 @@ class EpisodeWriter:
                 self._episode.elevation_observation_timestamps,
                 self._episode.elevation_observations,
             )
-        if self._episode.policy_chunks:
-            self._write_policy_chunks()
         for output, spool in self._state_spools.items():
             spool.write_to(self._base_directory / output)
+        for name, spool in self._table_spools.items():
+            spool.write_to(self._base_directory / "tables" / f"{name}.parquet")
         os.replace(self._base_directory, self._final_directory)
         self._published = True
 
@@ -266,38 +276,11 @@ class EpisodeWriter:
             )
         pq.write_table(table, output_path)
 
-    def _write_policy_chunks(self):
-        """Write the policy chunks received during this episode."""
-        records = []
-        for chunk in self._episode.policy_chunks:
-            record = dict(chunk)
-            chunk_id = record["chunk_id"]
-            if chunk_id is not None:
-                record.update(self._episode.chunk_execution.get(chunk_id, {}))
-            records.append(record)
-
-        schema = pa.schema(
-            [
-                ("chunk_id", pa.string()),
-                ("episode_number", pa.int64()),
-                ("episode_attempt_id", pa.string()),
-                ("generated_timestamp_ns", pa.timestamp("ns")),
-                ("interval_ns", pa.int64()),
-                ("chunk_received", pa.list_(pa.list_(pa.float32()))),
-                ("executor_received_timestamp_ns", pa.timestamp("ns")),
-                ("blended_chunk_id", pa.string()),
-                ("blend_policy_points", pa.int32()),
-            ]
-        )
-        output_path = self._base_directory / "policy" / "chunks.parquet"
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.Table.from_pylist(records, schema=schema), output_path)
-
 
 class DatasetWriter:
     """Write a dataset."""
 
-    _VERSION = "0.5.0"
+    _VERSION = "0.6.0"
     _RESERVED_ROOT_FIELDS = {"version", "episodes"}
 
     def __init__(self, dataset_dir, metadata):
@@ -499,6 +482,21 @@ def _metadata_mismatches(expected, existing, *, ignored=frozenset(), prefix=""):
         elif expected_value != existing_value:
             mismatches[path] = (existing_value, expected_value)
     return mismatches
+
+
+def _in_episode(episode, metadata):
+    """Whether a data message belongs to the open episode.
+
+    Nothing is recorded between episodes. A message that names an episode
+    attempt must name the open one, so a late message of the previous episode
+    is not mixed in; messages or episodes without an attempt ID are not compared.
+    """
+    if episode is None:
+        return False
+    attempt = metadata.get("episode_attempt_id")
+    return (
+        episode.attempt_id is None or attempt is None or attempt == episode.attempt_id
+    )
 
 
 def parse_command_payload(metadata):
@@ -726,25 +724,12 @@ def main():
             dataset_writer.set_leader_ker_metadata(ker_metadata)
             continue
 
-        if event_id == "policy_chunk":
-            if (
-                episode is not None
-                and event["metadata"].get("episode_attempt_id") == episode.attempt_id
-            ):
-                event_metadata = event["metadata"]
-                episode.policy_chunks.append(
-                    {
-                        "chunk_id": event_metadata.get("chunk_id"),
-                        "episode_number": event_metadata.get(
-                            "episode_number", episode.number
-                        ),
-                        "episode_attempt_id": event_metadata.get("episode_attempt_id"),
-                        "generated_timestamp_ns": event_metadata.get(
-                            "generated_timestamp_ns", event_metadata.get("timestamp")
-                        ),
-                        "interval_ns": event_metadata["interval"],
-                        "chunk_received": event["value"].to_pylist(),
-                    }
+        in_episode = _in_episode(episode, event["metadata"])
+
+        if event_id.startswith("table_"):
+            if in_episode:
+                episode_writer.write_table_row(
+                    event_id.removeprefix("table_"), event["value"]
                 )
             continue
 
@@ -754,7 +739,7 @@ def main():
             # one selects the timestamp field for the process lifetime.
             timestamp = source_time.joint_state(event_id, event["metadata"])
 
-        if episode is None:
+        if not in_episode:
             continue
         if timestamp is None:
             if event_id.startswith("camera_"):
@@ -772,17 +757,6 @@ def main():
             last_action_timestamps[event_id] = timestamp
 
         # Main process
-        if event_id in {"arm_right_action", "arm_left_action"}:
-            chunk_id = event["metadata"].get("chunk_id")
-            if chunk_id is not None:
-                execution = episode.chunk_execution.setdefault(chunk_id, {})
-                for key in (
-                    "executor_received_timestamp_ns",
-                    "blended_chunk_id",
-                    "blend_policy_points",
-                ):
-                    if key in event["metadata"]:
-                        execution[key] = event["metadata"][key]
         if event_id.startswith("arm_"):
             episode_writer.write_state(
                 event_id, event["value"], timestamp, event["metadata"]
