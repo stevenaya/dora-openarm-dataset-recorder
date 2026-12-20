@@ -462,11 +462,12 @@ The standard rollout dataflow connects two tables:
 
 | Input | File | One row per |
 | --- | --- | --- |
-| `table_policy_requests` | `tables/policy_requests.parquet` | Model reply accepted by the policy node |
+| `table_policy_requests` | `tables/policy_requests.parquet` | Model reply accepted by the policy node, or the start of a wait in which it asked nothing |
 | `table_executor_receipts` | `tables/executor_receipts.parquet` | Executor receipt (adopted, rejected, completed) |
 
 Their columns are defined by the policy node and the actions executor. Rows of
-the two tables and the action rows are joined by `chunk_id`.
+the two tables and the action rows are joined by the chunk id: `reply.chunk_id`
+in the request table, `chunk_id` in the other two.
 
 ### 6.5 KER Metadata
 
