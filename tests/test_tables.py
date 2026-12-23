@@ -326,11 +326,12 @@ def test_a_bad_message_ends_its_episode_and_not_the_recorder(
     metadata = yaml.safe_load((dataset / "metadata.yaml").read_text("utf-8"))
     assert [episode["id"] for episode in metadata["episodes"]] == ["2"]
     assert [path.name for path in (dataset / "episodes").iterdir()] == ["2"]
+    assert len(list((dataset / "orphaned").glob(".partial-1.*"))) == 1
     table = pq.read_table(dataset / "episodes/2/tables/receipts.parquet")
     assert table["id"].to_pylist() == ["good"]
 
 
-def test_quit_leaves_an_episode_that_cannot_be_saved_as_it_is(monkeypatch, tmp_path):
+def test_quit_sets_an_episode_that_cannot_be_saved_aside(monkeypatch, tmp_path):
     events = [
         command("start", episode_number=1),
         message("table_receipts", pa.array([1.0, 2.0])),
@@ -347,8 +348,9 @@ def test_quit_leaves_an_episode_that_cannot_be_saved_as_it_is(monkeypatch, tmp_p
         ("record", False),
         ("quit", False),
     ]
-    episodes = tmp_path / "dataset" / "episodes"
-    assert [path.name for path in episodes.iterdir()] == [".partial-1"]
+    dataset = tmp_path / "dataset"
+    assert not list((dataset / "episodes").iterdir())
+    assert len(list((dataset / "orphaned").glob(".partial-1.*"))) == 1
 
 
 # ── Staging on disk ──────────────────────────────────────────────────────────
@@ -425,10 +427,18 @@ def test_a_failed_commit_leaves_the_episode_open_for_a_retry(tmp_path, monkeypat
     assert table["qpos"].to_pylist() == [[float(i)] for i in range(4)]
 
 
-def test_a_cancelled_episode_leaves_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr(TableSpool, "BATCH_ROWS", 1)
-    _, _, writer = make_writer(tmp_path)
-    write(writer, "lifter_elevation_observation", pa.array([1.0]), 1)
-    assert list((tmp_path / "dataset/episodes/.partial-0").rglob("*.parquet"))
+def test_a_cancelled_episode_is_set_aside_with_its_rows(tmp_path, monkeypatch):
+    """Also the rows that were still in memory; nothing of it stays among the episodes."""
+    monkeypatch.setattr(TableSpool, "BATCH_ROWS", 2)
+    dataset, _, writer = make_writer(tmp_path)
+    for i in range(3):
+        write(writer, "lifter_elevation_observation", pa.array([float(i)]), i)
     writer.cancel()
+
     assert not list((tmp_path / "dataset/episodes").iterdir())
+    assert dataset._episode_results == []
+    (kept,) = (tmp_path / "dataset/orphaned").iterdir()
+    assert kept.name.startswith(".partial-0.")
+    assert [path.name for path in kept.iterdir()] == ["obs"]
+    table = pq.read_table(kept / "obs/lifter/elevation.parquet")
+    assert table["value"].to_pylist() == [[0.0], [1.0], [2.0]]

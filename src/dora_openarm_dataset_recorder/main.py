@@ -50,6 +50,20 @@ class Episode:
     error: str | None = None
 
 
+def move_to_orphaned(dataset_directory, path):
+    """Move an episode directory aside, under ``orphaned/``, and return where."""
+    orphaned_directory = dataset_directory / "orphaned"
+    orphaned_directory.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    destination = orphaned_directory / f"{path.name}.{timestamp}"
+    suffix = 1
+    while destination.exists():
+        destination = orphaned_directory / f"{path.name}.{timestamp}.{suffix}"
+        suffix += 1
+    shutil.move(str(path), destination)
+    return destination
+
+
 def state_output(input_id):
     """Return where a state input is written and how its bare arrays are named.
 
@@ -127,8 +141,19 @@ class EpisodeWriter:
         shutil.rmtree(self._final_directory / ".state-spool", ignore_errors=True)
 
     def cancel(self):
-        """Cancel this episode."""
-        shutil.rmtree(self._base_directory, ignore_errors=True)
+        """Set this episode aside under ``orphaned/`` with what it has recorded."""
+        assembled = True
+        for output, spool in self._spools.items():
+            try:
+                spool.write_to(self._base_directory / output)
+            except (ValueError, OSError) as error:
+                # Its staged batches stay under .state-spool.
+                assembled = False
+                print(f"Cancelled episode: {output} not assembled: {error}", flush=True)
+        if assembled:
+            shutil.rmtree(self._base_directory / ".state-spool", ignore_errors=True)
+        destination = move_to_orphaned(self._directory, self._base_directory)
+        print(f"Cancelled episode kept at {destination}", flush=True)
 
     def rollback_publish(self):
         """Restore a published directory when the metadata commit fails."""
@@ -257,20 +282,8 @@ class DatasetWriter:
         )
         if not incomplete_directories:
             return
-        orphaned_directory = self._base_directory / "orphaned"
-        orphaned_directory.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         for incomplete_directory in incomplete_directories:
-            destination = (
-                orphaned_directory / f"{incomplete_directory.name}.{timestamp}"
-            )
-            suffix = 1
-            while destination.exists():
-                destination = orphaned_directory / (
-                    f"{incomplete_directory.name}.{timestamp}.{suffix}"
-                )
-                suffix += 1
-            shutil.move(str(incomplete_directory), destination)
+            destination = move_to_orphaned(self._base_directory, incomplete_directory)
             print(f"Quarantined interrupted episode: {destination}")
 
     def set_leader_ker_metadata(self, ker_metadata):
@@ -568,7 +581,6 @@ def _record_events(event_reader, dataset_writer, node):
     """
     episode = None
     episode_writer = None
-    last_action_timestamps = {}
     # Camera frames and arm observations take their timestamp from the rule
     # shared with the observer (see source_time.py).
     source_time = SourceTime()
@@ -604,7 +616,6 @@ def _record_events(event_reader, dataset_writer, node):
                     candidate_writer = dataset_writer.create_episode_writer(candidate)
                     episode = candidate
                     episode_writer = candidate_writer
-                    last_action_timestamps.clear()
                     result_episode_id = episode.number
                 elif command in ("success", "fail"):
                     if episode is None:
@@ -631,9 +642,8 @@ def _record_events(event_reader, dataset_writer, node):
                     dataset_writer.update_metadata(payload)
                 elif command == "quit":
                     if episode is not None and episode.error is not None:
-                        # Its directory stays as it is; the next start of the
-                        # recorder moves it to orphaned/.
                         should_quit = True
+                        episode_writer.cancel()
                         raise ValueError(_unsaved(episode))
                     if episode is not None:
                         episode_metadata = payload.get("episode", {})
@@ -689,9 +699,7 @@ def _record_events(event_reader, dataset_writer, node):
         try:
             if arm_error is not None:
                 raise arm_error
-            _record(
-                event, arm_time, episode_writer, source_time, last_action_timestamps
-            )
+            _record(event, arm_time, episode_writer, source_time)
         except Exception as error:
             # The episode is not saved, and the recorder goes on: the next
             # episode may be fine, and the sender of the commands is told.
@@ -709,7 +717,7 @@ def _unsaved(episode):
     )
 
 
-def _record(event, arm_time, writer, source_time, last_action_timestamps):
+def _record(event, arm_time, writer, source_time):
     """Write one data message into the open episode."""
     event_id, metadata = event["id"], event["metadata"]
 
@@ -743,13 +751,6 @@ def _record(event, arm_time, writer, source_time, last_action_timestamps):
             timestamp = to_ns(metadata["dispatch_timestamp"])
         else:
             timestamp = to_ns(metadata["timestamp"])
-    if is_action:
-        # A node that reports its last sent command on every request
-        # repeats it until the next one is sent.
-        if last_action_timestamps.get(event_id) == timestamp:
-            return
-        last_action_timestamps[event_id] = timestamp
-
     value = event["value"]
     if (
         event_id.startswith("arm_")

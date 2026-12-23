@@ -158,7 +158,7 @@ def command(name, number=0):
     }
 
 
-def test_an_action_is_timed_by_its_dispatch_and_recorded_once(run_events):
+def test_an_action_is_timed_by_its_dispatch_each_time_it_arrives(run_events):
     side = "right"
     events = [command("start")]
     for index, dispatch in enumerate(
@@ -182,15 +182,17 @@ def test_an_action_is_timed_by_its_dispatch_and_recorded_once(run_events):
     events.append(command("success"))
     episode = run_events(events) / "0"
     table = pq.read_table(episode / "action" / "arms" / side / "state.parquet")
+    # The arm node reports its last sent command on every request: the same
+    # command arrives again, and is a row again.
     assert table["timestamp"].cast(pa.int64()).to_pylist() == [
+        OBSERVATION_NS,
         OBSERVATION_NS,
         OBSERVATION_NS + 1,
     ]
-    assert table["qpos"].to_pylist() == [[0.25, 0.5], [0.25, 0.5]]
-    assert table["meta_chunk_id"].to_pylist() == ["chunk-a", "chunk-a"]
-    assert table["meta_blended_chunk_id"].to_pylist() == [
-        "chunk-before",
-        "chunk-before",
+    assert table["meta_observation_timestamp"].to_pylist() == [
+        MESSAGE_NS,
+        MESSAGE_NS + 1,
+        MESSAGE_NS + 2,
     ]
 
 

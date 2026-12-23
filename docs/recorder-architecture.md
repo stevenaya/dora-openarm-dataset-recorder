@@ -75,7 +75,6 @@ by a few variables:
 episode is None                    idle
 episode is not None                recording
 episode_writer                     writer for the current .partial-<id>
-last_action_timestamps             action deduplication cache for this episode
 ```
 
 The recorder therefore permits at most one active episode at a time.
@@ -190,7 +189,7 @@ complete business object; the fallback exists for older generic callers.
 | `start` | Creates an episode and `.partial-<id>` | Returns an error and leaves the current episode active | Does not write an episode result |
 | `success` | Returns an error | Completes with `success: true` | Publishes the directory and appends a metadata result |
 | `fail` | Returns an error | Completes with `success: false` | Publishes the directory and appends a metadata result |
-| `cancel` | Succeeds as a no-op | Deletes the partial directory and returns to idle | Does not append a metadata result |
+| `cancel` | Succeeds as a no-op | Moves the partial directory to `orphaned/` and returns to idle | Does not append a metadata result |
 | `metadata` | Merges a dataset patch | Also allowed | Updates only `metadata.yaml` |
 | `quit` | Exits | Completes the active episode, then exits | An active episode is recorded as failed by default |
 
@@ -310,8 +309,7 @@ After receiving a valid `start`, the recorder:
 4. Verifies that neither the final nor partial directory exists.
 5. Creates `episodes/.partial-<id>`.
 6. Installs the candidate as the active `Episode`.
-7. Clears the action-timestamp deduplication cache.
-8. Returns a successful result.
+7. Returns a successful result.
 
 The active state is replaced only after both the candidate and writer have been
 created successfully. A failed start validation therefore does not leave a
@@ -329,8 +327,7 @@ Different streams use different storage strategies:
 - A message that names another episode attempt is ignored (section 6.4).
 
 When `episode is None`, ordinary action, observation, and camera events are
-ignored and do not update the deduplication cache. `command` and `ker_metadata`
-are not subject to this restriction.
+ignored. `command` and `ker_metadata` are not subject to this restriction.
 
 ### 5.3 Success or Fail
 
@@ -359,9 +356,11 @@ After a successful completion, the main loop clears `episode` and
 
 ### 5.4 Cancel
 
-`cancel` recursively removes `.partial-<id>`, clears the active episode, and
-does not append to the `episodes` list in `metadata.yaml`. It is intended for
-discarding an incomplete collection. Use `fail` when failed data must be kept.
+`cancel` assembles the tables from what had arrived, moves `.partial-<id>` to
+`orphaned/.partial-<id>.<time>`, clears the active episode, and does not append
+to the `episodes` list in `metadata.yaml`. Nothing is deleted: a cancelled
+episode is out of the dataset and can still be looked at. Use `fail` when
+failed data must stay in the dataset.
 
 ### 5.5 Consecutive Episodes
 
@@ -398,28 +397,16 @@ executing at that time.
 Table inputs have no `timestamp` column. Like every table they have
 `meta_timestamp`, the send time Dora attaches to the message (section 6.3).
 
-### 6.2 Action Deduplication
+### 6.2 Repeated Actions
 
 Arm actions commonly come from `commanded_position` (physical arm) or
-`latest_command_<side>` (MuJoCo), which may repeat the same command. The recorder
-stores the last selected action time independently for every action input.
-Physical snapshots use the stable `dispatch_timestamp`, not
-the timestamp of each snapshot publication:
-
-```text
-same input + same timestamp as previous accepted action -> drop
-otherwise                                               -> record
-```
-
-The cache is updated only while an episode is active and is cleared on every
-`start`. The final action of one episode therefore cannot suppress the first
-action of the next episode.
-
-This is not a global set of seen timestamps. The sequence `10, 11, 10` records
-all three values. Its purpose is to remove duplicate latest-command snapshots,
-not to reorder or clean out-of-order events.
-
-Observation, camera, and table events do not use this deduplication rule.
+`latest_command_<side>` (MuJoCo): the node reports its last dispatched command
+on every state request, so the same command arrives again until the next one
+is dispatched. Every arrival is a row. The rows of one command have the same
+`timestamp`, its `dispatch_timestamp`, and differ in
+`meta_observation_timestamp`, the state request each answers; the action rows
+therefore pair one to one with the observation rows of the same requests. A
+reader that wants each command once keeps the first row of each `timestamp`.
 
 ### 6.3 What a Table Holds
 
@@ -444,8 +431,7 @@ recorder does not choose the columns; they are what the messages carried:
 - A column whose type changes within an episode, or a field with the name of
   a metadata column, is a message that cannot be recorded (section 11.3).
 - Rows are staged in batches of 512 and assembled into the Parquet file at
-  completion. No file is created for an input without messages, and a
-  cancelled episode leaves none.
+  completion. No file is created for an input without messages.
 
 ### 6.4 Episode Membership and Table Inputs
 
@@ -816,10 +802,9 @@ fails):
   saved.
 - `result` reports `{"command": "record", "ok": false, "episode_id": ...,
   "error": "<input>: <reason>"}` once, for the first such message.
-- `success` and `fail` are refused with the same reason; `cancel` removes the
-  episode, and the next `start` records as usual.
-- `quit` stops the recorder and leaves the episode under `.partial-<id>`; the
-  next startup moves it to `orphaned/`.
+- `success` and `fail` are refused with the same reason; `cancel` moves the
+  episode to `orphaned/`, and the next `start` records as usual.
+- `quit` stops the recorder and moves the episode to `orphaned/`.
 
 A metadata entry whose type changes is found when the rows are staged, every
 512 rows or by the command that ends the episode; in the second case that

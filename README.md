@@ -109,8 +109,10 @@ otherwise `timestamp`, for both arms for the process lifetime, even before
 recording starts. An arm observation without the selected field cannot be
 recorded (see Commands); restart the recorder to select another field. Episode
 start/cancel/completion do not reset it.
-Actions use `dispatch_timestamp` when present, otherwise `timestamp`. An action
-with the time of the one before it on the same input is not recorded again.
+Actions use `dispatch_timestamp` when present, otherwise `timestamp`. The arm
+node reports its last dispatched command on every state request, so the same
+command is a row each time it arrives, with the same `timestamp`;
+`meta_observation_timestamp` tells the rows apart.
 Observations of anything but an arm use `timestamp`.
 
 ## Commands
@@ -142,8 +144,12 @@ field, a camera frame without `encoding`, a full disk) ends
 its episode, not the recorder. The episode takes no more data and is never
 saved: `result` reports `{"command": "record", "ok": false}` with the input and
 the reason once, `success` and `fail` are refused with the same reason, and
-`cancel` removes the episode. The next `start` records as usual. `quit` leaves
-such an episode under `.partial-<id>`.
+`cancel` sets the episode aside. The next `start` records as usual. `quit` sets
+such an episode aside as well.
+
+`cancel` never deletes: the episode directory, with the tables assembled from
+what had arrived, is moved to `orphaned/.partial-<id>.<time>` and is not in
+`metadata.yaml`.
 
 Active episodes are written under `episodes/.partial-<id>` and then published under the
 final episode ID. Interrupted partial episodes and published directories missing from
@@ -159,8 +165,7 @@ arrive.
 
 Completion assembles each Parquet file one batch at a time. Staged batches are
 removed after dataset metadata commits; they remain available for retry if
-completion fails. Cancellation removes the partial episode, including staged
-batches.
+completion fails.
 
 ## License
 
