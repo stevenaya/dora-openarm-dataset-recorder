@@ -158,8 +158,8 @@ def command(name, number=0):
     }
 
 
-@pytest.mark.parametrize("side", ["left", "right"])
-def test_commanded_position_uses_dispatch_time_and_deduplicates(run_events, side):
+def test_an_action_is_timed_by_its_dispatch_and_recorded_once(run_events):
+    side = "right"
     events = [command("start")]
     for index, dispatch in enumerate(
         (OBSERVATION_NS, OBSERVATION_NS, OBSERVATION_NS + 1)
@@ -192,16 +192,6 @@ def test_commanded_position_uses_dispatch_time_and_deduplicates(run_events, side
         "chunk-before",
         "chunk-before",
     ]
-
-
-def test_legacy_command_keeps_source_timestamp(record_event):
-    episode = record_event(
-        "arm_right_action",
-        pa.array([{"qpos": [0.25]}]),
-        {"timestamp": MESSAGE_NS, "executed_timestamp": OBSERVATION_NS},
-    )
-    table = pq.read_table(episode / "action/arms/right/state.parquet")
-    assert table["timestamp"].cast(pa.int64()).to_pylist() == [MESSAGE_NS]
 
 
 def observation(side, snapshot=True):

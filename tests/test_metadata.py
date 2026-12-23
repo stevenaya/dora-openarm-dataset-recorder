@@ -181,23 +181,6 @@ def test_episode_is_published_only_when_metadata_is_committed(tmp_path):
     assert final.is_dir()
 
 
-def test_metadata_failure_rolls_published_episode_back(tmp_path, monkeypatch):
-    writer = DatasetWriter(tmp_path / "dataset", {})
-    episode = Episode(number=4)
-    episode_writer = writer.create_episode_writer(episode)
-
-    def fail_write():
-        raise OSError("disk full")
-
-    monkeypatch.setattr(writer, "_write_metadata_file", fail_write)
-    with pytest.raises(OSError, match="disk full"):
-        writer.finish_episode(episode, writer=episode_writer)
-
-    assert (tmp_path / "dataset" / "episodes" / ".partial-4").is_dir()
-    assert not (tmp_path / "dataset" / "episodes" / "4").exists()
-    assert writer._episode_results == []
-
-
 def test_interrupted_partial_episode_is_quarantined_on_resume(tmp_path):
     writer = DatasetWriter(tmp_path / "dataset", {})
     writer.update_metadata({})

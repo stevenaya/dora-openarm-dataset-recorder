@@ -12,18 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""The Parquet tables of an episode: where each input goes and what a table holds."""
 
+import gc
+import pathlib
+import weakref
+
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 import dora_openarm_dataset_recorder.main as recorder
+from dora_openarm_dataset_recorder.main import DatasetWriter, Episode, state_output
 from dora_openarm_dataset_recorder.table_spool import TableSpool
 
 
 class FakeNode:
-    def __init__(self, events):
+    def __init__(self, events, inputs=()):
         self.events = iter(events)
+        self.inputs = {name: "source/output" for name in inputs}
 
     def next(self, timeout=None):
         return next(self.events, None)
@@ -32,180 +40,309 @@ class FakeNode:
         return {"nodes": []}
 
     def node_config(self):
-        return {"inputs": {}}
+        return {"inputs": self.inputs}
 
 
 @pytest.fixture
 def run_events(monkeypatch, tmp_path):
-    def run(events):
+    def run(events, inputs=()):
         monkeypatch.setenv("RECORDER_DATASET_DIR", str(tmp_path / "dataset"))
-        monkeypatch.setattr(recorder.dora, "Node", lambda: FakeNode(events))
+        monkeypatch.setattr(recorder.dora, "Node", lambda: FakeNode(events, inputs))
         recorder.main([])
         return tmp_path / "dataset" / "episodes"
 
     return run
 
 
-def command(name, attempt=None):
-    metadata = {"episode_number": 0}
-    if attempt is not None:
-        metadata["episode_attempt_id"] = attempt
-    return {
-        "type": "INPUT",
-        "id": "command",
-        "value": pa.array([name]),
-        "metadata": metadata,
-    }
+def command(name, **metadata):
+    return message("command", pa.array([name]), **metadata)
 
 
-def row(name, value, attempt=None):
-    metadata = {} if attempt is None else {"episode_attempt_id": attempt}
-    return {
-        "type": "INPUT",
-        "id": f"table_{name}",
-        "value": value if isinstance(value, pa.Array) else pa.array([value]),
-        "metadata": metadata,
-    }
+def message(input_id, value, **metadata):
+    if not isinstance(value, pa.Array):
+        value = pa.array([value])
+    return {"type": "INPUT", "id": input_id, "value": value, "metadata": metadata}
 
 
-def test_columns_come_from_the_messages(run_events):
-    """Later and missing fields are null; nothing is added, renamed or dropped."""
-    actions = pa.array(
-        [{"chunk_id": "a", "actions": [[0.5, 1.5], [2.5, 3.5]], "sent_ns": 7}],
-        type=pa.struct(
-            [
-                ("chunk_id", pa.string()),
-                ("actions", pa.list_(pa.list_(pa.float32()))),
-                ("sent_ns", pa.int64()),
-            ]
-        ),
-    )
-    events = [
-        command("start"),
-        row("policy_requests", actions),
-        row("policy_requests", {"chunk_id": "b", "reason": "late"}),
-        row("executor_receipts", {"chunk_id": "a", "status": "adopted"}),
-        command("success"),
-    ]
-    tables = run_events(events) / "0" / "tables"
+# ── Where an input is written ────────────────────────────────────────────────
 
-    assert sorted(path.name for path in tables.iterdir()) == [
-        "executor_receipts.parquet",
-        "policy_requests.parquet",
-    ]
-    requests = pq.read_table(tables / "policy_requests.parquet")
-    assert requests.schema == pa.schema(
+
+@pytest.mark.parametrize(
+    ("input_id", "expected"),
+    [
+        # The arms keep the place they had before the rule.
+        ("arm_right_action", ("action/arms/right/state.parquet", "qpos")),
+        ("arm_left_observation", ("obs/arms/left/state.parquet", "qpos")),
+        # <name>_<sub_name>_<kind> -> <kind>/<name>/<sub_name>.parquet
+        ("lifter_elevation_action", ("action/lifter/elevation.parquet", "value")),
+        ("lifter_elevation_observation", ("obs/lifter/elevation.parquet", "value")),
+        # Everything between the name and the kind is the sub name.
+        ("hand_left_thumb_action", ("action/hand/left_thumb.parquet", "value")),
+        # No sub name, or no kind.
+        ("elevation_action", None),
+        ("arm_right_state", None),
+    ],
+)
+def test_where_a_state_input_is_written(input_id, expected):
+    output = state_output(input_id)
+    if expected is None:
+        assert output is None
+    else:
+        assert output == (pathlib.Path(expected[0]), expected[1])
+
+
+def test_an_input_that_would_not_be_recorded_stops_the_recorder(run_events):
+    with pytest.raises(SystemExit, match="does not record: elevation_action, extra"):
+        run_events(
+            [],
+            inputs=[
+                "command",
+                "ker_metadata",
+                "camera_head",
+                "table_requests",
+                "arm_right_action",
+                "lifter_elevation_action",
+                "elevation_action",
+                "extra",
+            ],
+        )
+
+
+# ── What a table holds ───────────────────────────────────────────────────────
+
+
+def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
+    """Every field with its type, every metadata entry; a column a row lacks is null."""
+    state_type = pa.struct(
         [
-            ("chunk_id", pa.string()),
-            ("actions", pa.list_(pa.list_(pa.float32()))),
-            ("sent_ns", pa.int64()),
-            ("reason", pa.string()),
+            ("qpos", pa.list_(pa.float32())),
+            ("tmos", pa.list_(pa.int32())),
+            ("motor_status", pa.list_(pa.string())),
+            ("bus", pa.struct([("carrier", pa.bool_()), ("bus_off", pa.int64())])),
         ]
     )
-    assert requests.to_pylist() == [
-        {
-            "chunk_id": "a",
-            "actions": [[0.5, 1.5], [2.5, 3.5]],
-            "sent_ns": 7,
-            "reason": None,
-        },
-        {"chunk_id": "b", "actions": None, "sent_ns": None, "reason": "late"},
-    ]
-    receipts = pq.read_table(tables / "executor_receipts.parquet")
-    assert receipts.to_pylist() == [{"chunk_id": "a", "status": "adopted"}]
-
-
-def test_only_rows_of_the_open_episode_are_recorded(run_events):
-    events = [
-        row("receipts", {"chunk_id": "before"}, "attempt-1"),
-        command("start", "attempt-1"),
-        row("receipts", {"chunk_id": "previous"}, "attempt-0"),
-        row("receipts", {"chunk_id": "current"}, "attempt-1"),
-        row("receipts", {"chunk_id": "unnamed"}),
-        command("success"),
-        row("receipts", {"chunk_id": "after"}, "attempt-1"),
-    ]
-    tables = run_events(events) / "0" / "tables"
-
-    table = pq.read_table(tables / "receipts.parquet")
-    assert table["chunk_id"].to_pylist() == ["current", "unnamed"]
-
-
-def test_an_episode_without_an_attempt_id_takes_every_row(run_events):
+    state = {
+        "qpos": [0.25, 0.5],
+        "tmos": [31, 32],
+        "motor_status": ["ENABLED", "ENABLED"],
+        "bus": {"carrier": True, "bus_off": 0},
+    }
     events = [
         command("start"),
-        row("receipts", {"chunk_id": "a"}, "attempt-7"),
-        command("success"),
-    ]
-    tables = run_events(events) / "0" / "tables"
-
-    assert pq.read_table(tables / "receipts.parquet").num_rows == 1
-
-
-def test_no_table_messages_no_tables_directory(run_events):
-    events = [
-        command("start"),
-        {
-            "type": "INPUT",
-            "id": "arm_right_observation",
-            "value": pa.array([0.25, 0.5], type=pa.float32()),
-            "metadata": {"timestamp": 1_700_000_000_000_000_000},
-        },
+        message(
+            "arm_right_observation",
+            pa.array([state], type=state_type),
+            timestamp=10,
+            start_epoch=3,
+        ),
+        message("arm_right_action", {"qpos": [0.5]}, timestamp=11, chunk_id="a"),
+        message(
+            "arm_right_action",
+            {"qpos": [0.5]},
+            timestamp=12,
+            chunk_id="b",
+            blended_chunk_id="a",
+            row_timestamps_ns=[12, 13],
+        ),
+        # A message that is a bare array is one column.
+        message(
+            "lifter_elevation_observation",
+            pa.array([0.75], type=pa.float32()),
+            timestamp=13,
+        ),
+        # A table input has no timestamp column of its own.
+        message("table_receipts", {"status": "adopted"}, timestamp=14),
+        message("table_receipts", {"status": "rejected", "reason": "late"}),
         command("success"),
     ]
     episode = run_events(events) / "0"
 
-    assert (episode / "obs").is_dir()
-    assert not (episode / "tables").exists()
-
-
-def test_a_cancelled_episode_leaves_no_table(run_events):
-    events = [
-        command("start"),
-        row("receipts", {"chunk_id": "a"}),
-        command("cancel"),
+    observations = pq.read_table(episode / "obs/arms/right/state.parquet")
+    assert observations.schema == pa.schema(
+        [
+            ("timestamp", pa.timestamp("ns")),
+            *state_type,
+            ("meta_timestamp", pa.int64()),
+            ("meta_start_epoch", pa.int64()),
+        ]
+    )
+    assert observations.drop_columns("timestamp").to_pylist() == [
+        {**state, "meta_timestamp": 10, "meta_start_epoch": 3}
     ]
-    episodes = run_events(events)
+    actions = pq.read_table(episode / "action/arms/right/state.parquet")
+    assert actions.drop_columns(["timestamp", "qpos"]).to_pylist() == [
+        {
+            "meta_timestamp": 11,
+            "meta_chunk_id": "a",
+            "meta_blended_chunk_id": None,
+            "meta_row_timestamps_ns": None,
+        },
+        {
+            "meta_timestamp": 12,
+            "meta_chunk_id": "b",
+            "meta_blended_chunk_id": "a",
+            "meta_row_timestamps_ns": [12, 13],
+        },
+    ]
+    elevation = pq.read_table(episode / "obs/lifter/elevation.parquet")
+    assert elevation.drop_columns("timestamp").to_pylist() == [
+        {"value": [0.75], "meta_timestamp": 13}
+    ]
+    receipts = pq.read_table(episode / "tables/receipts.parquet")
+    assert receipts.to_pylist() == [
+        {"status": "adopted", "meta_timestamp": 14, "reason": None},
+        {"status": "rejected", "meta_timestamp": None, "reason": "late"},
+    ]
 
-    assert list(episodes.iterdir()) == []
 
-
-def test_a_column_type_change_stops_the_recorder(run_events):
+def test_a_wrapped_new_position_is_the_arm_position(run_events):
     events = [
         command("start"),
-        row("receipts", {"chunk_id": "a", "frozen": 3}),
-        row("receipts", {"chunk_id": "b", "frozen": "three"}),
+        message("arm_right_action", {"new_position": {"qpos": [0.5]}}, timestamp=9),
         command("success"),
     ]
-    with pytest.raises(ValueError, match="receipts.frozen was int64, got string"):
-        run_events(events)
+    episode = run_events(events) / "0"
+
+    table = pq.read_table(episode / "action/arms/right/state.parquet")
+    assert table["qpos"].to_pylist() == [[0.5]]
 
 
 @pytest.mark.parametrize(
-    "value",
+    ("messages", "error"),
     [
-        pa.array([1.0, 2.0], type=pa.float32()),
-        pa.array([{"chunk_id": "a"}, {"chunk_id": "b"}]),
+        # A table input takes structs only, one per message.
+        ([(pa.array([1.0, 2.0]), {})], "takes one struct per message"),
+        ([(pa.array([{"a": 1}, {"a": 2}]), {})], "takes one struct per message"),
+        (
+            [(pa.array([{"frozen": 3}]), {}), (pa.array([{"frozen": "three"}]), {})],
+            "receipts.frozen was int64, got string",
+        ),
+        (
+            [
+                (pa.array([{"a": 1}]), {"step": 1}),
+                (pa.array([{"a": 1}]), {"step": "x"}),
+            ],
+            "type changed during an episode: receipts",
+        ),
+        ([(pa.array([{"meta_step": 1}]), {"step": 1})], "column meta_step twice"),
     ],
 )
-def test_a_message_must_be_one_struct(run_events, value):
-    events = [command("start"), row("receipts", value), command("success")]
-    with pytest.raises(ValueError, match="takes one struct per message"):
-        run_events(events)
+def test_what_a_table_refuses(tmp_path, messages, error):
+    spool = TableSpool(tmp_path, "receipts")
+    with pytest.raises(ValueError, match=error):
+        for value, metadata in messages:
+            spool.append(value, metadata)
+        spool.flush()
 
 
-def test_columns_widen_across_staged_batches(tmp_path, monkeypatch):
-    """A field first seen after earlier batches were staged still gets its type."""
+# ── Which messages belong to the episode ─────────────────────────────────────
+
+
+def test_only_messages_of_the_open_episode_are_recorded(run_events):
+    events = [
+        message("table_receipts", {"id": "before"}, episode_attempt_id="attempt-1"),
+        command("start", episode_attempt_id="attempt-1"),
+        message("table_receipts", {"id": "previous"}, episode_attempt_id="attempt-0"),
+        message("table_receipts", {"id": "current"}, episode_attempt_id="attempt-1"),
+        message("table_receipts", {"id": "unnamed"}),
+        command("success"),
+        message("table_receipts", {"id": "after"}, episode_attempt_id="attempt-1"),
+    ]
+    episode = run_events(events) / "0"
+
+    table = pq.read_table(episode / "tables/receipts.parquet")
+    assert table["id"].to_pylist() == ["current", "unnamed"]
+
+
+def test_an_episode_without_an_attempt_id_takes_every_message(run_events):
+    events = [
+        command("start"),
+        message("table_receipts", {"id": "a"}, episode_attempt_id="attempt-7"),
+        command("success"),
+    ]
+    episode = run_events(events) / "0"
+
+    assert pq.read_table(episode / "tables/receipts.parquet").num_rows == 1
+
+
+# ── Staging on disk ──────────────────────────────────────────────────────────
+
+
+def make_writer(tmp_path):
+    dataset = DatasetWriter(tmp_path / "dataset", {})
+    episode = Episode(number=0)
+    return dataset, episode, dataset.create_episode_writer(episode)
+
+
+def write(writer, input_id, value, timestamp, metadata=None):
+    path, bare = state_output(input_id)
+    writer.write_row(
+        path, input_id, value, metadata or {}, timestamp=timestamp, bare=bare
+    )
+
+
+def test_a_staged_row_does_not_retain_the_input_buffer(tmp_path):
+    dataset, episode, writer = make_writer(tmp_path)
+    backing = np.arange(100_000, dtype=np.float32)
+    owner = weakref.ref(backing)
+    # A tiny Arrow slice can keep a much larger underlying allocation alive.
+    value = pa.array(backing).slice(0, 8)
+    write(writer, "arm_right_observation", value, 123)
+    del value, backing
+    gc.collect()
+    assert owner() is None
+
+
+def test_a_long_episode_is_staged_in_batches_and_assembled_in_order(
+    tmp_path, monkeypatch
+):
+    """Memory holds less than one batch; a column first seen in a late batch fits."""
+    monkeypatch.setattr(TableSpool, "BATCH_ROWS", 7)
+    dataset, episode, writer = make_writer(tmp_path)
+    for i in range(100):
+        metadata = {"chunk_id": str(i)} if i >= 50 else {}
+        write(writer, "arm_left_action", pa.array([{"qpos": [float(i)]}]), i, metadata)
+        assert all(len(spool.rows) < 7 for spool in writer._spools.values())
+    dataset.finish_episode(episode, writer=writer)
+
+    base = tmp_path / "dataset/episodes/0"
+    assert not (base / ".state-spool").exists()
+    table = pq.read_table(base / "action/arms/left/state.parquet")
+    assert table["timestamp"].cast(pa.int64()).to_pylist() == list(range(100))
+    assert table["qpos"].to_pylist() == [[float(i)] for i in range(100)]
+    assert table["meta_chunk_id"].to_pylist() == [None] * 50 + [
+        str(i) for i in range(50, 100)
+    ]
+
+
+def test_a_failed_commit_leaves_the_episode_open_for_a_retry(tmp_path, monkeypatch):
     monkeypatch.setattr(TableSpool, "BATCH_ROWS", 2)
-    spool = TableSpool(tmp_path / "spool", "requests")
-    for index in range(5):
-        message = {"chunk_id": str(index), "prior": None}
-        if index == 4:
-            message.update(prior=[[1.0]], frozen=2)
-        spool.append(pa.array([message]), {})
-    spool.write_to(tmp_path / "out" / "requests.parquet")
+    dataset, episode, writer = make_writer(tmp_path)
+    for i in range(3):
+        write(writer, "arm_left_action", pa.array([float(i)]), i)
+    original = dataset._write_metadata_file
 
-    table = pq.read_table(tmp_path / "out" / "requests.parquet")
-    assert table["chunk_id"].to_pylist() == ["0", "1", "2", "3", "4"]
-    assert table["prior"].to_pylist() == [None, None, None, None, [[1.0]]]
-    assert table["frozen"].to_pylist() == [None, None, None, None, 2]
+    def fail():
+        raise OSError("metadata disk failure")
+
+    monkeypatch.setattr(dataset, "_write_metadata_file", fail)
+    with pytest.raises(OSError, match="metadata disk failure"):
+        dataset.finish_episode(episode, writer=writer)
+    episodes = tmp_path / "dataset/episodes"
+    assert [path.name for path in episodes.iterdir()] == [".partial-0"]
+    assert dataset._episode_results == []
+
+    write(writer, "arm_left_action", pa.array([3.0]), 3)
+    monkeypatch.setattr(dataset, "_write_metadata_file", original)
+    dataset.finish_episode(episode, writer=writer)
+    table = pq.read_table(episodes / "0/action/arms/left/state.parquet")
+    assert table["qpos"].to_pylist() == [[float(i)] for i in range(4)]
+
+
+def test_a_cancelled_episode_leaves_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(TableSpool, "BATCH_ROWS", 1)
+    _, _, writer = make_writer(tmp_path)
+    write(writer, "lifter_elevation_observation", pa.array([1.0]), 1)
+    assert list((tmp_path / "dataset/episodes/.partial-0").rglob("*.parquet"))
+    writer.cancel()
+    assert not list((tmp_path / "dataset/episodes").iterdir())
