@@ -38,36 +38,55 @@ def to_ns(value):
 
 
 class SourceTime:
-    """Select the source time of camera frames and joint-state samples."""
+    """Select the source time of camera frames and joint-state samples.
+
+    A sample's source time is its ``observation_timestamp`` when the node that
+    took it gives one (the arm node: when it read the state; the camera node:
+    when the driver took the frame), otherwise the ``timestamp`` dora-rs
+    attaches, the send time. The first sample decides which, for the lifetime
+    of the process; a later sample without that field is an error.
+    """
 
     def __init__(self):
-        """Start with no joint-state field selected."""
+        """Start with no field selected."""
         self.joint_state_field = None
+        self.camera_fields = {}
 
-    def camera(self, metadata):
-        """Return the source time of a camera frame: its ``timestamp``."""
-        return to_ns(metadata["timestamp"])
+    def camera(self, input_id, metadata):
+        """Return the source time of one camera frame.
+
+        Each camera selects its field with its first frame: cameras are
+        separate nodes, and not all of them give ``observation_timestamp``.
+        """
+        if input_id not in self.camera_fields:
+            self.camera_fields[input_id] = _field(metadata)
+            print(
+                f"{input_id} timestamp field: {self.camera_fields[input_id]}",
+                flush=True,
+            )
+        return _read(input_id, self.camera_fields[input_id], metadata)
 
     def joint_state(self, input_id, metadata):
         """Return the source time of one arm joint-state sample.
 
-        The first sample of either arm selects ``observation_timestamp`` if
-        it is present, otherwise ``timestamp``, for both arms and for the
-        lifetime of the process. Every later sample must carry that field.
+        The first sample of either arm selects the field for both arms.
         """
         if self.joint_state_field is None:
-            self.joint_state_field = (
-                "observation_timestamp"
-                if "observation_timestamp" in metadata
-                else "timestamp"
-            )
+            self.joint_state_field = _field(metadata)
             print(
                 f"Arm observation timestamp field: {self.joint_state_field}",
                 flush=True,
             )
-        if self.joint_state_field not in metadata:
-            raise ValueError(
-                f"{input_id} is missing locked timestamp field "
-                f"{self.joint_state_field!r}"
-            )
-        return to_ns(metadata[self.joint_state_field])
+        return _read(input_id, self.joint_state_field, metadata)
+
+
+def _field(metadata):
+    return (
+        "observation_timestamp" if "observation_timestamp" in metadata else "timestamp"
+    )
+
+
+def _read(input_id, field, metadata):
+    if field not in metadata:
+        raise ValueError(f"{input_id} is missing locked timestamp field {field!r}")
+    return to_ns(metadata[field])

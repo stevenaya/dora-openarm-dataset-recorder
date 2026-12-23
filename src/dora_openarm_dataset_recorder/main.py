@@ -743,7 +743,7 @@ def main():
             continue
         if timestamp is None:
             if event_id.startswith("camera_"):
-                timestamp = source_time.camera(event["metadata"])
+                timestamp = source_time.camera(event_id, event["metadata"])
             elif (
                 event_id in {"arm_right_action", "arm_left_action"}
                 and "dispatch_timestamp" in event["metadata"]

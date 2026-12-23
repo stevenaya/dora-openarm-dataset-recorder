@@ -32,13 +32,25 @@ MESSAGE_DATETIME = datetime.datetime(
 MESSAGE_DATETIME_NS = math.ceil(MESSAGE_DATETIME.timestamp() * 1_000_000_000)
 
 
-def test_a_frame_is_timed_by_its_message():
+def test_each_camera_picks_its_field_with_its_first_frame_for_good(capsys):
     rule = SourceTime()
-    both = {"timestamp": MESSAGE_DATETIME, "observation_timestamp": SNAPSHOT_NS}
-    # A datetime becomes integer nanoseconds, rounded up; a snapshot time is not a frame's.
-    assert rule.camera(both) == MESSAGE_DATETIME_NS
-    assert type(rule.camera(both)) is int
-    assert rule.camera({"timestamp": MESSAGE_NS}) == MESSAGE_NS
+    taken = {"timestamp": MESSAGE_DATETIME, "observation_timestamp": SNAPSHOT_NS}
+    sent = {"timestamp": MESSAGE_DATETIME}
+    # One camera node says when the driver took the frame; another does not, and
+    # its frames are timed by their message: a datetime, made integer
+    # nanoseconds, rounded up.
+    assert rule.camera("camera_head", taken) == SNAPSHOT_NS
+    assert rule.camera("camera_wrist", sent) == MESSAGE_DATETIME_NS
+    assert type(rule.camera("camera_wrist", sent)) is int
+    assert capsys.readouterr().out == (
+        "camera_head timestamp field: observation_timestamp\n"
+        "camera_wrist timestamp field: timestamp\n"
+    )
+    assert rule.camera("camera_wrist", taken) == MESSAGE_DATETIME_NS
+    with pytest.raises(
+        ValueError, match="camera_head.*locked timestamp field 'observation_timestamp'"
+    ):
+        rule.camera("camera_head", sent)
 
 
 @pytest.mark.parametrize(

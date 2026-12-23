@@ -28,6 +28,10 @@ The timestamp of camera frames and arm observations is computed by
 observer reports the same value as the source time of the samples it hands to
 the policy, so the two can be matched exactly.
 
+A camera's first recorded frame selects `observation_timestamp` (when the camera
+driver took the frame, as `dora-openarm-camera` gives it) if present, otherwise
+`timestamp`, for that camera for the process lifetime.
+
 The first left/right arm observation selects `observation_timestamp` if present,
 otherwise `timestamp`, for both arms for the process lifetime, even before
 recording starts. The selected field must remain present; restart the recorder

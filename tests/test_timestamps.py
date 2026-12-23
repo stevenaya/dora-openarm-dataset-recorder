@@ -131,19 +131,25 @@ def test_other_state_inputs_keep_message_timestamp(record_event, event_id, path)
     assert table["timestamp"].cast(pa.int64()).to_pylist() == [MESSAGE_NS]
 
 
-def test_camera_keeps_message_timestamp(record_event):
+@pytest.mark.parametrize(
+    ("times", "expected"),
+    [
+        # When the camera node says when the driver took the frame, that time;
+        (
+            {"timestamp": MESSAGE_NS, "observation_timestamp": OBSERVATION_NS},
+            OBSERVATION_NS,
+        ),
+        # otherwise the message's.
+        ({"timestamp": MESSAGE_NS}, MESSAGE_NS),
+    ],
+)
+def test_a_frame_is_named_by_when_it_was_taken(record_event, times, expected):
     episode = record_event(
-        "camera_head",
-        pa.array([1, 2], type=pa.uint8()),
-        {
-            "timestamp": MESSAGE_NS,
-            "observation_timestamp": OBSERVATION_NS,
-            "encoding": "jpg",
-        },
+        "camera_head", pa.array([1, 2], type=pa.uint8()), {**times, "encoding": "jpg"}
     )
     directory = episode / "cameras" / "head"
-    assert [path.name for path in directory.iterdir()] == [f"{MESSAGE_NS}.jpg"]
-    assert (directory / f"{MESSAGE_NS}.jpg").read_bytes() == bytes([1, 2])
+    assert [path.name for path in directory.iterdir()] == [f"{expected}.jpg"]
+    assert (directory / f"{expected}.jpg").read_bytes() == bytes([1, 2])
 
 
 def command(name, number=0):
@@ -331,7 +337,8 @@ def test_locked_arm_field_does_not_affect_other_inputs(run_events):
     for path in outputs.values():
         table = pq.read_table(episode / path)
         assert table["timestamp"].cast(pa.int64()).to_pylist() == [MESSAGE_NS]
-    assert (episode / "cameras" / "head" / f"{MESSAGE_NS}.jpg").is_file()
+    # The camera's own field is its own as well: its frame says when it was taken.
+    assert (episode / "cameras" / "head" / f"{OBSERVATION_NS}.jpg").is_file()
 
 
 def test_arm_action_ignores_unknown_and_list_valued_metadata(run_events):

@@ -129,7 +129,7 @@ following exact names and prefixes:
 | `arm_*_observation` | Optional | Arm observation | Locked `observation_timestamp` or legacy `timestamp` |
 | `elevation_action` | Optional | Lifter action | `timestamp` |
 | `elevation_observation` | Optional | Lifter observation | `timestamp` |
-| `camera_*` | Optional | Encoded image | `timestamp`, `encoding` |
+| `camera_*` | Optional | Encoded image | Locked `observation_timestamp` or `timestamp`; `encoding` |
 | `table_<name>` | Optional | One row of `tables/<name>.parquet` per message | Optional `episode_attempt_id` |
 | `ker_metadata` | Optional | KER leader firmware and hardware information | No additional requirement |
 
@@ -373,7 +373,10 @@ Arm observations lock `observation_timestamp` (or legacy `timestamp`) on the
 first observation for both arms for the entire process, including before an
 episode starts. A later missing selected field raises an error. Arm actions use
 `dispatch_timestamp` when present, falling back to `timestamp` for legacy and
-MuJoCo outputs. Lifter and camera events use `timestamp` independently.
+MuJoCo outputs. Each camera locks `observation_timestamp` (when the camera
+driver took the frame) or `timestamp` on its first recorded frame, for itself
+and for the entire process; a later frame without it raises an error. Lifter
+events use `timestamp`.
 
 - A `datetime.datetime` supplied by Dora is converted to POSIX nanoseconds.
 - A numeric timestamp is passed directly to the Arrow `timestamp[ns]` column.
