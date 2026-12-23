@@ -30,7 +30,8 @@ from numpy.typing import ArrayLike
 import shutil
 import yaml
 
-from .config import load as load_settings
+from .config import RecorderConfig
+from .settings import SettingsUnusable, load
 from .source_time import SourceTime, to_ns
 from .state_spool import StateSpool
 from .table_spool import TableSpool
@@ -615,9 +616,15 @@ def _collect_dynamic_metadata(metadata, settings, node):
             metadata["frequencies"]["cameras"][camera_name] = frequency
 
 
-def main():
-    """Collect data and record them."""
-    settings = load_settings()
+def main(args=None):
+    """Collect data and record them.
+
+    ``args``: the command line, sys.argv by default.
+    """
+    try:
+        settings = load(RecorderConfig, args)
+    except SettingsUnusable as error:
+        raise SystemExit(str(error)) from None
 
     node = dora.Node()
     if settings.metadata_file is None:

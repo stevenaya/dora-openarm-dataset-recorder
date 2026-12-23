@@ -4,22 +4,39 @@ A [Dora](https://dora-rs.ai/) node that records data as an OpenArm dataset.
 
 ## Settings
 
-All settings come from one environment variable, `RECORDER`, holding a JSON
-object. There are no command-line flags and no per-setting environment
-variables. An unknown key, a wrong type (values are not converted) or a
-missing `dataset_dir` stops the node at startup with an error that names
-`RECORDER` and the key.
+Each setting is taken from the node's arguments (`--dataset-dir /data/run/dataset`),
+else its environment variables (`RECORDER_DATASET_DIR=/data/run/dataset`), else
+the experiment file that `OPENARM_CONFIG` names (under `nodes:` and the node's
+id in the dataflow), else the default. `dora-openarm-dataset-recorder --help`
+lists the arguments. The settings are validated once at startup; an unknown
+key, a wrong value or a missing `dataset_dir` stops the node with an error
+naming the key.
 
-| Key | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `dataset_dir` | str | required | The dataset directory itself; `metadata.yaml` and `episodes/` are written directly in it. Created with its parents if missing |
-| `metadata_file` | str or null | `null` | YAML file read as the initial dataset metadata |
-| `operation_type` | `"teleop"` or `"rollout"` | `"teleop"` | Recorded operation type |
-| `docker_image` | str or null | `null` | Stored as `model.docker_image` for rollouts |
+With an experiment file, give all of the node's settings there, and none as
+arguments or environment variables in the dataflow: those come first and would
+override the file without a word.
 
-```sh
-export RECORDER='{"dataset_dir": "/data/run/dataset", "operation_type": "rollout"}'
+```yaml
+# The experiment file that OPENARM_CONFIG names
+nodes:
+  recorder:
+    dataset_dir: /data/run/dataset
+    operation_type: rollout
 ```
+
+```yaml
+# Or in the dataflow
+- id: recorder
+  path: dora-openarm-dataset-recorder
+  args: --dataset-dir /data/run/dataset --operation-type rollout
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `dataset_dir` | required | The dataset directory itself; `metadata.yaml` and `episodes/` are written directly in it. Created with its parents if missing |
+| `metadata_file` | `null` | YAML file read as the initial dataset metadata |
+| `operation_type` | `"teleop"` | Recorded operation type: `"teleop"` or `"rollout"` |
+| `docker_image` | `null` | Stored as `model.docker_image` for rollouts |
 
 ## Timestamps
 

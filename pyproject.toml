@@ -29,6 +29,7 @@ dependencies = [
   "dora-rs >= 0.5.0",
   "numpy",
   "pydantic >= 2",
+  "pydantic-settings[yaml] >= 2.14",
   "pyyaml >= 6.0",
 ]
 

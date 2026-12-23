@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -39,11 +38,9 @@ class FakeNode:
 @pytest.fixture
 def run_events(monkeypatch, tmp_path):
     def run(events):
-        monkeypatch.setenv(
-            "RECORDER", json.dumps({"dataset_dir": str(tmp_path / "dataset")})
-        )
+        monkeypatch.setenv("RECORDER_DATASET_DIR", str(tmp_path / "dataset"))
         monkeypatch.setattr(recorder.dora, "Node", lambda: FakeNode(events))
-        recorder.main()
+        recorder.main([])
         return tmp_path / "dataset" / "episodes"
 
     return run

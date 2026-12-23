@@ -12,87 +12,85 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
+import os
 
 import pyarrow as pa
 import pytest
 import yaml
 
-from dora_openarm_dataset_recorder import config
 import dora_openarm_dataset_recorder.main as recorder
 
 
-def load(settings):
-    return config.load({"RECORDER": json.dumps(settings)})
+@pytest.fixture(autouse=True)
+def _no_outside_settings(monkeypatch):
+    for name in os.environ:
+        if name.startswith("RECORDER_") or name in (
+            "OPENARM_CONFIG",
+            "DORA_NODE_CONFIG",
+        ):
+            monkeypatch.delenv(name)
 
 
-def test_defaults():
-    assert load({"dataset_dir": "/data/run/dataset"}).model_dump() == {
-        "dataset_dir": "/data/run/dataset",
+def start(monkeypatch, tmp_path, args=(), env=None, experiment=None):
+    """Start the recorder; return the settings it would run with."""
+    seen = []
+
+    def collect(metadata, settings, node):
+        seen.append(settings)
+        raise StopIteration
+
+    monkeypatch.setattr(recorder.dora, "Node", lambda: None)
+    monkeypatch.setattr(recorder, "_collect_dynamic_metadata", collect)
+    monkeypatch.setenv("DORA_NODE_CONFIG", "node_id: recorder\n")
+    if experiment is not None:
+        path = tmp_path / "experiment.yaml"
+        path.write_text(yaml.safe_dump({"nodes": experiment}))
+        monkeypatch.setenv("OPENARM_CONFIG", str(path))
+    for name, value in (env or {}).items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(StopIteration):
+        recorder.main(list(args))
+    return seen[0]
+
+
+def test_arguments_then_variables_then_the_experiment_file(monkeypatch, tmp_path):
+    settings = start(
+        monkeypatch,
+        tmp_path,
+        args=["--operation-type", "rollout"],
+        env={"RECORDER_OPERATION_TYPE": "teleop", "RECORDER_DATASET_DIR": "/env"},
+        experiment={
+            "recorder": {"dataset_dir": "/file", "docker_image": "registry/model:1"},
+            "evaluation-ui": {"dataset_dir": "/ui"},
+        },
+    )
+    assert settings.model_dump() == {
+        "dataset_dir": "/env",
         "metadata_file": None,
-        "operation_type": "teleop",
-        "docker_image": None,
+        "operation_type": "rollout",
+        "docker_image": "registry/model:1",
     }
 
 
-def test_all_keys():
-    settings = load(
-        {
-            "dataset_dir": "/data/run/dataset",
-            "metadata_file": "/data/metadata.yaml",
-            "operation_type": "rollout",
-            "docker_image": "registry/model:1",
-        }
-    )
-    assert settings.metadata_file == "/data/metadata.yaml"
-    assert settings.operation_type == "rollout"
-    assert settings.docker_image == "registry/model:1"
-
-
-def test_reads_the_process_environment(monkeypatch):
-    monkeypatch.setenv("RECORDER", '{"dataset_dir": "somewhere"}')
-    assert config.load().dataset_dir == "somewhere"
-
-
-@pytest.mark.parametrize("environ", [{}, {"RECORDER": ""}, {"RECORDER": "{}"}])
-def test_dataset_dir_is_required(environ):
-    with pytest.raises(config.ConfigError) as error:
-        config.load(environ)
-    assert "RECORDER" in str(error.value)
-    assert "dataset_dir: required key is missing" in str(error.value)
-
-
-@pytest.mark.parametrize("key", ["directory", "name", "DATASET_DIR", "append"])
-def test_unknown_key_names_the_variable_and_key(key):
-    with pytest.raises(config.ConfigError) as error:
-        load({"dataset_dir": "/data/run/dataset", key: "dataset"})
-    assert "RECORDER" in str(error.value)
-    assert f"{key}: unknown key" in str(error.value)
-
-
 @pytest.mark.parametrize(
-    ("key", "value"),
+    "experiment, message",
     [
-        ("dataset_dir", 3),
-        ("dataset_dir", None),
-        ("dataset_dir", ""),
-        ("dataset_dir", ["/data", "dataset"]),
-        ("metadata_file", 1),
-        ("metadata_file", False),
-        ("operation_type", "replay"),
-        ("operation_type", None),
-        ("docker_image", 1.5),
+        ({}, "dataset_dir: required"),
+        ({"dataset_dir": ""}, "dataset_dir"),
+        ({"dataset_dir": "/data", "name": "dataset"}, "name: unknown setting"),
+        ({"dataset_dir": "/data", "operation_type": "replay"}, "operation_type"),
     ],
 )
-def test_bad_type(key, value):
-    with pytest.raises(config.ConfigError, match=f"RECORDER[^\\n]*:\\n  {key}"):
-        load({"dataset_dir": "/data/run/dataset", key: value})
-
-
-@pytest.mark.parametrize("raw", ["{", "[]", '"/data/run/dataset"'])
-def test_not_a_json_object(raw):
-    with pytest.raises(config.ConfigError, match="RECORDER"):
-        config.load({"RECORDER": raw})
+def test_bad_settings_stop_the_node_before_it_starts(
+    monkeypatch, tmp_path, experiment, message
+):
+    monkeypatch.setattr(recorder.dora, "Node", lambda: pytest.fail("Node started"))
+    monkeypatch.setenv("DORA_NODE_CONFIG", "node_id: recorder\n")
+    path = tmp_path / "experiment.yaml"
+    path.write_text(yaml.safe_dump({"nodes": {"recorder": experiment}}))
+    monkeypatch.setenv("OPENARM_CONFIG", str(path))
+    with pytest.raises(SystemExit, match=message):
+        recorder.main([])
 
 
 class FakeNode:
@@ -109,29 +107,11 @@ class FakeNode:
         return {"inputs": {}}
 
 
-def test_invalid_settings_fail_before_node_start(monkeypatch):
-    monkeypatch.setattr(recorder.dora, "Node", lambda: pytest.fail("Node started"))
-    monkeypatch.delenv("RECORDER", raising=False)
-    with pytest.raises(ValueError, match="RECORDER"):
-        recorder.main()
-
-
 def test_dataset_dir_is_the_dataset_directory_itself(monkeypatch, tmp_path):
     """No name is appended: metadata.yaml lands directly in dataset_dir."""
     source = tmp_path / "source.yaml"
     source.write_text("tasks:\n- prompt: pick\n", encoding="utf-8")
     dataset_dir = tmp_path / "run" / "nested" / "my-dataset"
-    monkeypatch.setenv(
-        "RECORDER",
-        json.dumps(
-            {
-                "dataset_dir": str(dataset_dir),
-                "metadata_file": str(source),
-                "operation_type": "rollout",
-                "docker_image": "registry/model:1",
-            }
-        ),
-    )
     events = [
         {
             "type": "INPUT",
@@ -142,7 +122,14 @@ def test_dataset_dir_is_the_dataset_directory_itself(monkeypatch, tmp_path):
         for name in ("start", "success")
     ]
     monkeypatch.setattr(recorder.dora, "Node", lambda: FakeNode(events))
-    recorder.main()
+    recorder.main(
+        [
+            f"--dataset-dir={dataset_dir}",
+            f"--metadata-file={source}",
+            "--operation-type=rollout",
+            "--docker-image=registry/model:1",
+        ]
+    )
 
     assert sorted(path.name for path in dataset_dir.iterdir()) == [
         "episodes",

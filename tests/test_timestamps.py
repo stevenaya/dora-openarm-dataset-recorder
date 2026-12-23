@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import datetime
-import json
 import math
 
 import pyarrow as pa
@@ -40,11 +39,9 @@ class FakeNode:
 @pytest.fixture
 def run_events(monkeypatch, tmp_path):
     def run(events, name="dataset"):
-        monkeypatch.setenv(
-            "RECORDER", json.dumps({"dataset_dir": str(tmp_path / name)})
-        )
+        monkeypatch.setenv("RECORDER_DATASET_DIR", str(tmp_path / name))
         monkeypatch.setattr(recorder.dora, "Node", lambda: FakeNode(events))
-        recorder.main()
+        recorder.main([])
         return tmp_path / name / "episodes"
 
     return run

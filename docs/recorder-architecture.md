@@ -84,9 +84,11 @@ The recorder therefore permits at most one active episode at a time.
 
 ## 3. Startup Configuration
 
-All settings come from the `RECORDER` environment variable, a JSON object
-validated at startup (unknown keys and wrong types are errors). There are no
-command-line options:
+Each setting is taken from the node's arguments (`--dataset-dir`), else its
+environment variables (`RECORDER_DATASET_DIR`), else the experiment file that
+`OPENARM_CONFIG` names (under `nodes:` and the node's id in the dataflow), else
+the default. They are validated at startup (unknown keys and wrong values are
+errors):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -97,7 +99,7 @@ command-line options:
 
 Startup proceeds in this order:
 
-1. Read and validate `RECORDER`, then create the Dora node.
+1. Read and validate the settings, then create the Dora node.
 2. Read `metadata_file`; an empty file is treated as `{}`.
 3. Add dynamic metadata, including the operation type, model or equipment
    placeholders, and nominal frequencies.
@@ -890,7 +892,7 @@ recorder responsible for control, synchronization, and data cleaning.
 ```yaml
 - id: recorder
   path: dora-openarm-dataset-recorder
-  # Launch with RECORDER='{"dataset_dir": "...", "operation_type": "rollout"}'
+  args: --dataset-dir /data/run/dataset --operation-type rollout
   inputs:
     command:
       source: evaluation-ui/recorder_command
@@ -911,7 +913,7 @@ recorder responsible for control, synchronization, and data cleaning.
 ```yaml
 - id: recorder
   path: dora-openarm-dataset-recorder
-  # Launch with RECORDER='{"dataset_dir": "..."}' (operation_type defaults to teleop)
+  args: --dataset-dir /data/run/dataset # operation_type defaults to teleop
   inputs:
     command:
       source: ui/command
