@@ -574,13 +574,87 @@ def main(args=None):
         event_reader.finish()
 
 
+class Recording:
+    """The episode being recorded, if there is one, and the commands on it."""
+
+    def __init__(self, dataset_writer):
+        """Start with no episode."""
+        self._dataset_writer = dataset_writer
+        self.episode = None
+        self.writer = None
+        self.quitting = False
+
+    def run(self, command, metadata):
+        """Carry out one command; a command that is refused raises."""
+        payload = parse_command_payload(metadata)
+        if command == "start":
+            self._start(payload, metadata)
+        elif command in ("success", "fail"):
+            if self.episode is None:
+                raise ValueError("no episode is active")
+            self.episode.success = command == "success"
+            self._finish(payload)
+        elif command == "cancel":
+            if self.episode is not None:
+                self.writer.cancel()
+                self.episode = self.writer = None
+        elif command == "metadata":
+            self._dataset_writer.update_metadata(payload)
+        elif command == "quit":
+            if self.episode is not None and self.episode.error is not None:
+                self.quitting = True
+                self.writer.cancel()
+            if self.episode is not None:
+                self._finish(payload)
+            self.quitting = True
+        else:
+            raise ValueError("unknown command")
+
+    def refuse(self, error):
+        """Close the episode to more data: a message of it could not be recorded."""
+        self.episode.error = str(error)
+
+    def _start(self, payload, metadata):
+        if self.episode is not None:
+            raise ValueError("an episode is already active")
+        episode = Episode()
+        episode.number = payload.get(
+            "episode_number", metadata.get("episode_number", 0)
+        )
+        episode.attempt_id = payload.get(
+            "episode_attempt_id", metadata.get("episode_attempt_id")
+        )
+        episode.task_index = payload.get("task_index", metadata.get("task_index", 0))
+        episode.metadata = payload.get("episode", {})
+        if not isinstance(episode.metadata, dict):
+            raise ValueError("episode metadata must be an object")
+        # The episode is the open one only once its directory exists.
+        self.writer = self._dataset_writer.create_episode_writer(episode)
+        self.episode = episode
+
+    def _finish(self, payload):
+        if self.episode.error is not None:
+            raise ValueError(_unsaved(self.episode))
+        episode_metadata = payload.get("episode", {})
+        if not isinstance(episode_metadata, dict):
+            raise ValueError("episode metadata must be an object")
+        try:
+            self._dataset_writer.finish_episode(
+                self.episode, episode_metadata, writer=self.writer
+            )
+        except BadMessage as error:
+            # Found only now, when the last rows were staged.
+            self.refuse(error)
+            raise ValueError(_unsaved(self.episode)) from error
+        self.episode = self.writer = None
+
+
 def _record_events(event_reader, dataset_writer, node):
     """Record events read by event_reader until they end or quit is received.
 
     ``node`` sends the command results.
     """
-    episode = None
-    episode_writer = None
+    recording = Recording(dataset_writer)
     # Camera frames and arm observations take their timestamp from the rule
     # shared with the observer (see source_time.py).
     source_time = SourceTime()
@@ -590,91 +664,22 @@ def _record_events(event_reader, dataset_writer, node):
             continue
 
         event_id = event["id"]
+        metadata = event["metadata"]
         if event_id == "command":
             command = event["value"][0].as_py()
-            result_episode_id = episode.number if episode is not None else None
-            should_quit = False
+            episode = recording.episode
             try:
-                payload = parse_command_payload(event["metadata"])
-                if command == "start":
-                    if episode is not None:
-                        raise ValueError("an episode is already active")
-                    candidate = Episode()
-                    candidate.number = payload.get(
-                        "episode_number", event["metadata"].get("episode_number", 0)
-                    )
-                    candidate.attempt_id = payload.get(
-                        "episode_attempt_id",
-                        event["metadata"].get("episode_attempt_id"),
-                    )
-                    candidate.task_index = payload.get(
-                        "task_index", event["metadata"].get("task_index", 0)
-                    )
-                    candidate.metadata = payload.get("episode", {})
-                    if not isinstance(candidate.metadata, dict):
-                        raise ValueError("episode metadata must be an object")
-                    candidate_writer = dataset_writer.create_episode_writer(candidate)
-                    episode = candidate
-                    episode_writer = candidate_writer
-                    result_episode_id = episode.number
-                elif command in ("success", "fail"):
-                    if episode is None:
-                        raise ValueError("no episode is active")
-                    if episode.error is not None:
-                        raise ValueError(_unsaved(episode))
-                    episode_metadata = payload.get("episode", {})
-                    if not isinstance(episode_metadata, dict):
-                        raise ValueError("episode metadata must be an object")
-                    episode.success = command == "success"
-                    dataset_writer.finish_episode(
-                        episode,
-                        episode_metadata,
-                        writer=episode_writer,
-                    )
-                    episode = None
-                    episode_writer = None
-                elif command == "cancel":
-                    if episode is not None:
-                        episode_writer.cancel()
-                        episode = None
-                        episode_writer = None
-                elif command == "metadata":
-                    dataset_writer.update_metadata(payload)
-                elif command == "quit":
-                    if episode is not None and episode.error is not None:
-                        should_quit = True
-                        episode_writer.cancel()
-                        raise ValueError(_unsaved(episode))
-                    if episode is not None:
-                        episode_metadata = payload.get("episode", {})
-                        if not isinstance(episode_metadata, dict):
-                            raise ValueError("episode metadata must be an object")
-                        dataset_writer.finish_episode(
-                            episode,
-                            episode_metadata,
-                            writer=episode_writer,
-                        )
-                        episode = None
-                        episode_writer = None
-                    should_quit = True
-                else:
-                    raise ValueError("unknown command")
+                recording.run(command, metadata)
             except Exception as error:
-                if isinstance(error, BadMessage) and episode is not None:
-                    # Found only now, when the last rows were staged.
-                    episode.error = str(error)
-                    error = _unsaved(episode)
                 print(f"Ignoring {command!r} command: {error}", flush=True)
-                _send_command_result(
-                    node,
-                    command,
-                    False,
-                    result_episode_id,
-                    error,
-                )
+                number = episode.number if episode is not None else None
+                _send_command_result(node, command, False, number, error)
             else:
-                _send_command_result(node, command, True, result_episode_id)
-            if should_quit:
+                # The episode the command was about: the one it ended or opened.
+                episode = episode or recording.episode
+                number = episode.number if episode is not None else None
+                _send_command_result(node, command, True, number)
+            if recording.quitting:
                 break
             continue
 
@@ -684,7 +689,6 @@ def _record_events(event_reader, dataset_writer, node):
             dataset_writer.set_leader_ker_metadata(ker_metadata)
             continue
 
-        metadata = event["metadata"]
         arm_time = arm_error = None
         if event_id.startswith("arm_") and event_id.endswith("_observation"):
             # Evaluated for every sample, also while not recording: the first
@@ -694,16 +698,17 @@ def _record_events(event_reader, dataset_writer, node):
             except ValueError as error:
                 arm_error = error
 
+        episode = recording.episode
         if not _in_episode(episode, metadata) or episode.error is not None:
             continue
         try:
             if arm_error is not None:
                 raise arm_error
-            _record(event, arm_time, episode_writer, source_time)
+            _record(event, arm_time, recording.writer, source_time)
         except Exception as error:
             # The episode is not saved, and the recorder goes on: the next
             # episode may be fine, and the sender of the commands is told.
-            episode.error = f"{event_id}: {error}"
+            recording.refuse(f"{event_id}: {error}")
             print(
                 f"Episode {episode.number} stops recording: {episode.error}", flush=True
             )
