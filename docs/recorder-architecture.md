@@ -10,10 +10,8 @@ Relevant implementation files:
 
 - [`main.py`](../src/dora_openarm_dataset_recorder/main.py)
 - [`table_spool.py`](../src/dora_openarm_dataset_recorder/table_spool.py)
-- [`migrate_eval_metadata.py`](../src/dora_openarm_dataset_recorder/migrate_eval_metadata.py)
 - [`test_metadata.py`](../tests/test_metadata.py)
 - [`test_tables.py`](../tests/test_tables.py)
-- [`test_migrate_eval_metadata.py`](../tests/test_migrate_eval_metadata.py)
 - [`test_frequency_detector.py`](../tests/test_frequency_detector.py)
 
 ## 1. Design Goals and Responsibility Boundaries
@@ -381,11 +379,12 @@ authority for completed episode results.
 
 Arm observations lock `observation_timestamp` (or legacy `timestamp`) on the
 first observation for both arms for the entire process, including before an
-episode starts. A later missing selected field raises an error. Arm actions use
+episode starts. A later observation without the selected field cannot be
+recorded (section 11.3). Arm actions use
 `dispatch_timestamp` when present, falling back to `timestamp` for legacy and
 MuJoCo outputs; so do the actions of any other device. Each camera locks `observation_timestamp` (when the camera
 driver took the frame) or `timestamp` on its first recorded frame, for itself
-and for the entire process; a later frame without it raises an error.
+and for the entire process; a later frame without it cannot be recorded.
 Observations of anything but an arm use `timestamp`.
 
 - A `datetime.datetime` supplied by Dora is converted to POSIX nanoseconds.
@@ -433,15 +432,17 @@ recorder does not choose the columns; they are what the messages carried:
    observation input, an array that is not a struct is one column: `qpos` for
    an arm, `value` for any other. If an arm message contains `new_position`,
    that field is the message; this supports nodes whose output wraps a command
-   envelope around the final position.
+   envelope around the final position. The floating-point values of an action
+   or observation message are stored as `float32`, whatever the sender's
+   precision; a `table_` input and the metadata keep theirs.
 3. One `meta_<key>` column for every entry of the event metadata. Dora itself
    attaches `timestamp`, the send time, so every table has `meta_timestamp`.
 
 - A column that first appears in a later message is null in the earlier rows.
   A column missing from a message is null in that row. A null-typed column
   (the sender had only `None`) takes its type from the first typed message.
-- A column whose type changes within an episode raises an error and stops the
-  recorder. So does a field with the name of a metadata column.
+- A column whose type changes within an episode, or a field with the name of
+  a metadata column, is a message that cannot be recorded (section 11.3).
 - Rows are staged in batches of 512 and assembled into the Parquet file at
   completion. No file is created for an input without messages, and a
   cancelled episode leaves none.
@@ -624,8 +625,8 @@ so they do not all need to remain in memory.
 ### 8.6 Compatibility with Earlier Versions
 
 Version 0.7.0 holds every field and every metadata entry of a message. Up to
-0.6.0 an arm table held only `qpos`, `qvel`, `qtorque` and `pose`, converted to
-`float32` lists, an arm action table held `chunk_id` and `blended_chunk_id`
+0.6.0 an arm table held only `qpos`, `qvel`, `qtorque` and `pose`, an arm
+action table held `chunk_id` and `blended_chunk_id`
 without the `meta_` prefix, and no table held any other metadata.
 Version 0.6.0 replaces `policy/chunks.parquet` with `tables/`. Version 0.5.0
 added the nullable `chunk_id` and `blended_chunk_id` columns of arm action
@@ -807,8 +808,9 @@ If writing Parquet or metadata raises an exception while completing an episode:
   completion or send `cancel`.
 
 If a data message of the open episode cannot be recorded (a table input that
-is not a struct, a column whose type changes, a camera frame without
-`encoding`, a write that fails):
+is not a struct, a column whose type changes, an arm observation without the
+selected timestamp field, a camera frame without `encoding`, a write that
+fails):
 
 - The recorder keeps running; the episode takes no more data and is never
   saved.
@@ -823,8 +825,7 @@ A metadata entry whose type changes is found when the rows are staged, every
 512 rows or by the command that ends the episode; in the second case that
 command's own result carries the reason.
 
-An arm observation without the timestamp field its first sample selected
-still stops the recorder, whether or not an episode is open (section 6.1).
+Outside an episode nothing is recorded, so no message is refused there.
 
 ### 11.4 Process Interruption
 
@@ -853,48 +854,7 @@ The runtime `metadata` command rejects top-level `episodes` patches. Historical
 conversion is kept separate from online collection so a UI cannot create,
 replace, or repair old episode results in bulk while recording.
 
-Old data is handled only by the one-time migration utility.
-
-## 12. Migrating Legacy Evaluation Metadata
-
-An old rollout dataset may contain both:
-
-```text
-metadata.yaml
-eval_metadata.yaml
-```
-
-It may also contain rollout episodes in `metadata.yaml` without `source`. Before
-resuming collection, run:
-
-```bash
-uv run dora-openarm-migrate-eval-metadata \
-  --dataset-dir /path/to/dataset \
-  --dry-run
-```
-
-Inspect the output, then remove `--dry-run`.
-
-Migration rules:
-
-1. `id`, `success`, and `task_index` from `metadata.yaml` take precedence.
-2. Extensible fields such as note and timestamp are merged from
-   `eval_metadata.yaml`.
-3. The old checkpoint is moved to `evaluation.checkpoint`.
-4. The old evaluation version is moved to `evaluation.schema_version`.
-5. On task-definition conflicts, tasks from `metadata.yaml` are preserved and a
-   diagnostic is printed.
-6. Missing `source` on rollout episodes is filled with `source: rollout`.
-7. An episode that exists only in evaluation metadata is restored only when its
-   directory exists and it has both success and task-index fields.
-8. `metadata.yaml` is backed up before writing.
-9. After success, `eval_metadata.yaml` is renamed as an archive.
-
-The migration utility does not rewrite episode Parquet files and does not
-upgrade the metadata version itself. A subsequent write by the current
-recorder maintains the current recorder format version.
-
-## 13. Explicit Non-Guarantees
+## 12. Explicit Non-Guarantees
 
 To keep the recorder focused, the current implementation does not:
 
@@ -919,7 +879,7 @@ is required, first identify the concrete failure mode, then add the smallest
 mechanism at the relevant input or writer boundary instead of making the
 recorder responsible for control, synchronization, and data cleaning.
 
-## 14. Recommended Dataflow Integration
+## 13. Recommended Dataflow Integration
 
 ### Rollout
 
@@ -964,7 +924,7 @@ recorder responsible for control, synchronization, and data cleaning.
 A teleoperation flow does not need a placeholder policy node. Declare no
 `table_*` input; the dataset then has no `tables/` directory.
 
-## 15. Test Coverage Priorities
+## 14. Test Coverage Priorities
 
 Current tests cover:
 
@@ -977,7 +937,6 @@ Current tests cover:
 - State tables: where each input is written, every field and metadata entry kept.
 - Table inputs: message-defined columns, episode membership, type changes.
 - Strict JSON-object parsing for command payloads.
-- Legacy evaluation metadata merge, backup, archive, and dry-run behavior.
 - Nominal frequency derivation through Dora timer paths.
 
 When recorder behavior changes, extend these existing boundaries with focused

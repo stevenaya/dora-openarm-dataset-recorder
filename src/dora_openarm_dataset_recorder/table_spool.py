@@ -13,6 +13,25 @@ class BadMessage(ValueError):
     """A message that cannot be a row of its table."""
 
 
+_FLOAT32 = {}
+
+
+def as_float32(type):
+    """Return the type with every floating-point value in it as float32."""
+    result = _FLOAT32.get(type)
+    if result is None:
+        if pa.types.is_floating(type):
+            result = pa.float32()
+        elif pa.types.is_list(type):
+            result = pa.list_(as_float32(type.value_type))
+        elif pa.types.is_struct(type):
+            result = pa.struct([(field.name, as_float32(field.type)) for field in type])
+        else:
+            result = type
+        _FLOAT32[type] = result
+    return result
+
+
 class TableSpool:
     """Collect one row per message, keeping at most one batch of them in memory.
 
@@ -33,12 +52,15 @@ class TableSpool:
         self.rows = []
         self.batches = 0
 
-    def append(self, value, metadata, *, timestamp=None, bare=None):
+    def append(self, value, metadata, *, timestamp=None, bare=None, float32=False):
         """Stage one message as one row.
 
         The message is one struct; where ``bare`` names a column, an array
-        that is not a struct is taken as the one value of that column.
+        that is not a struct is taken as the one value of that column. With
+        ``float32``, the floating-point values of the message are stored as
+        float32 whatever the sender's precision; its metadata is not changed.
         """
+        narrow = as_float32 if float32 else (lambda type: type)
         row = {}
         if timestamp is not None:
             self._add(row, "timestamp", timestamp, pa.timestamp("ns"))
@@ -47,9 +69,9 @@ class TableSpool:
         if isinstance(value, pa.StructArray) and len(value) == 1:
             entries = value[0].as_py()
             for field in value.type:
-                self._add(row, field.name, entries[field.name], field.type)
+                self._add(row, field.name, entries[field.name], narrow(field.type))
         elif bare is not None and not isinstance(value, pa.StructArray):
-            self._add(row, bare, value.to_pylist(), pa.list_(value.type))
+            self._add(row, bare, value.to_pylist(), narrow(pa.list_(value.type)))
         else:
             raise BadMessage(
                 f"{self.name} takes one struct per message, got {value.type} "

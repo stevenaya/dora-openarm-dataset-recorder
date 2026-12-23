@@ -42,7 +42,6 @@ dev = [
 
 [project.scripts]
 dora-openarm-dataset-recorder = "dora_openarm_dataset_recorder.main:main"
-dora-openarm-migrate-eval-metadata = "dora_openarm_dataset_recorder.migrate_eval_metadata:main"
 
 [project.urls]
 Repository = "https://github.com/enactic/dora-openarm-dataset-recorder"

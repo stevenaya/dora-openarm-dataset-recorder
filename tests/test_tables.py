@@ -151,11 +151,10 @@ def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
             blended_chunk_id="a",
             row_timestamps_ns=[12, 13],
         ),
-        # A message that is a bare array is one column.
+        # A message that is a bare array is one column. Whatever the sender's
+        # precision, an action or observation is stored as float32.
         message(
-            "lifter_elevation_observation",
-            pa.array([0.75], type=pa.float32()),
-            timestamp=13,
+            "lifter_elevation_observation", pa.array([0.75]), timestamp=13, gain=0.5
         ),
         # A table input has no timestamp column of its own.
         message("table_receipts", {"status": "adopted"}, timestamp=14),
@@ -192,8 +191,10 @@ def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
         },
     ]
     elevation = pq.read_table(episode / "obs/lifter/elevation.parquet")
+    assert elevation.schema.field("value").type == pa.list_(pa.float32())
+    assert elevation.schema.field("meta_gain").type == pa.float64()
     assert elevation.drop_columns("timestamp").to_pylist() == [
-        {"value": [0.75], "meta_timestamp": 13}
+        {"value": [0.75], "meta_timestamp": 13, "meta_gain": 0.5}
     ]
     receipts = pq.read_table(episode / "tables/receipts.parquet")
     assert receipts.to_pylist() == [

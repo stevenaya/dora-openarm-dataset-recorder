@@ -129,9 +129,9 @@ def test_existing_nested_runtime_fields_do_not_break_resume(tmp_path):
 
 def test_historical_episode_patch_is_rejected(tmp_path):
     writer = DatasetWriter(tmp_path / "dataset", {})
-    with pytest.raises(ValueError, match="no longer supported"):
+    with pytest.raises(ValueError, match="cannot change the episodes"):
         writer.update_metadata({"episodes": [{"id": "8", "note": "old"}]})
-    with pytest.raises(ValueError, match="no longer supported"):
+    with pytest.raises(ValueError, match="cannot change the episodes"):
         writer.update_metadata({"episodes": []})
 
 

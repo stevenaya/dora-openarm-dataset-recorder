@@ -228,20 +228,22 @@ def test_first_observation_locks_both_arms_before_recording(
     assert capsys.readouterr().out == f"Arm observation timestamp field: {field}\n"
 
 
-@pytest.mark.parametrize("side", ["left", "right"])
-@pytest.mark.parametrize("recording", [False, True])
-def test_missing_locked_field_fails_even_when_not_recording(
-    run_events, side, recording
-):
-    events = [observation("left")]
-    if recording:
-        events.append(command("start"))
-    events.append(observation(side, snapshot=False))
-    with pytest.raises(
-        ValueError,
-        match=f"arm_{side}_observation.*locked timestamp field 'observation_timestamp'",
-    ):
-        run_events(events)
+def test_an_arm_sample_without_the_locked_field_ends_its_episode(run_events):
+    """Outside an episode nothing is recorded, so there is nothing to refuse."""
+    events = [
+        observation("left"),
+        observation("right", snapshot=False),
+        command("start", 1),
+        observation("right", snapshot=False),
+        command("success"),
+        command("cancel"),
+        command("start", 2),
+        observation("right"),
+        command("success"),
+    ]
+    episodes = run_events(events)
+
+    assert [path.name for path in episodes.iterdir()] == ["2"]
 
 
 @pytest.mark.parametrize("end_command", ["success", "fail", "cancel"])
@@ -264,13 +266,12 @@ def test_timestamp_selection_survives_episode_changes(
         observation("right", snapshot=not snapshot),
         command("success"),
     ]
+    episodes = run_events(events)
     if snapshot:
-        with pytest.raises(
-            ValueError, match="locked timestamp field 'observation_timestamp'"
-        ):
-            run_events(events)
+        # The field selected in the first episode is still required: the
+        # sample without it ends the second episode, which is not saved.
+        assert not (episodes / "1").exists()
     else:
-        episodes = run_events(events)
         table = pq.read_table(
             episodes / "1" / "obs" / "arms" / "right" / "state.parquet"
         )

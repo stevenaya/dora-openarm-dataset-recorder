@@ -64,14 +64,16 @@ what the messages carried:
 1. `timestamp`, in action and observation tables only (see Timestamps).
 2. The fields of the message, each with its Arrow type. A message is one
    struct. For an action or observation input, an array that is not a struct
-   is one column: `qpos` for an arm, `value` for any other.
+   is one column: `qpos` for an arm, `value` for any other; and the
+   floating-point values of the message are stored as `float32`, whatever the
+   sender's precision.
 3. One `meta_<key>` column for every entry of the message's Dora metadata,
    among them `meta_timestamp`, the send time Dora attaches to every message.
 
 A column that a message lacks is null in that row, and a column that first
 appears later is null in the earlier rows. A column whose type changes within
-an episode stops the recorder, and so does a field with the name of a metadata
-column.
+an episode, or a field with the name of a metadata column, is a message that
+cannot be recorded (see Commands).
 
 A data message is recorded only while an episode is active. If both the message and the
 episode carry `episode_attempt_id` and the two differ, the message is dropped.
@@ -88,8 +90,8 @@ per state request, so it does not hold every command (see
 [the architecture notes](docs/recorder-architecture.md), section 8.1).
 
 Dataset format 0.7.0 holds every field and every metadata entry; up to 0.6.0
-an arm table held only `qpos`, `qvel`, `qtorque` and `pose` as `float32`
-lists, and an arm action table the two chunk columns without the prefix.
+an arm table held only `qpos`, `qvel`, `qtorque` and `pose`, and an arm action
+table the two chunk columns without the prefix.
 
 ## Timestamps
 
@@ -104,8 +106,9 @@ driver took the frame, as `dora-openarm-camera` gives it) if present, otherwise
 
 The first left/right arm observation selects `observation_timestamp` if present,
 otherwise `timestamp`, for both arms for the process lifetime, even before
-recording starts. The selected field must remain present; restart the recorder
-to select another field. Episode start/cancel/completion do not reset it.
+recording starts. An arm observation without the selected field cannot be
+recorded (see Commands); restart the recorder to select another field. Episode
+start/cancel/completion do not reset it.
 Actions use `dispatch_timestamp` when present, otherwise `timestamp`. An action
 with the time of the one before it on the same input is not recorded again.
 Observations of anything but an arm use `timestamp`.
@@ -134,7 +137,8 @@ output, every command reports a JSON result containing `command`, `ok`, an optio
 `episode_id`, and an error message on failure.
 
 A data message that cannot be recorded (a table input that is not a struct, a
-column whose type changes, a camera frame without `encoding`, a full disk) ends
+column whose type changes, an arm observation without the selected timestamp
+field, a camera frame without `encoding`, a full disk) ends
 its episode, not the recorder. The episode takes no more data and is never
 saved: `result` reports `{"command": "record", "ok": false}` with the input and
 the reason once, `success` and `fail` are refused with the same reason, and
@@ -157,19 +161,6 @@ Completion assembles each Parquet file one batch at a time. Staged batches are
 removed after dataset metadata commits; they remain available for retry if
 completion fails. Cancellation removes the partial episode, including staged
 batches.
-
-## Legacy evaluation metadata
-
-Runtime commands no longer patch historical episodes. Convert an older rollout that has
-`eval_metadata.yaml` or episodes without `source` once before resuming it:
-
-```bash
-uv run dora-openarm-migrate-eval-metadata --dataset-dir /path/to/dataset
-```
-
-Add `--dry-run` to inspect the decisions first. The command backs up `metadata.yaml`,
-merges checkpoint and episode annotations while keeping recorder identities authoritative,
-adds `source: rollout` where needed, and archives the old `eval_metadata.yaml`.
 
 ## License
 

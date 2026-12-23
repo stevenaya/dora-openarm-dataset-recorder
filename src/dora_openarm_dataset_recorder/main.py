@@ -221,10 +221,7 @@ class DatasetWriter:
     def update_metadata(self, payload):
         """Merge dataset metadata from a command payload."""
         if "episodes" in payload:
-            raise ValueError(
-                "historical episode patches are no longer supported; "
-                "run dora-openarm-migrate-eval-metadata"
-            )
+            raise ValueError("a metadata command cannot change the episodes")
         dataset_patch = payload.get("dataset", {})
         if not isinstance(dataset_patch, dict):
             raise ValueError("metadata payload 'dataset' must be an object")
@@ -678,15 +675,20 @@ def _record_events(event_reader, dataset_writer, node):
             continue
 
         metadata = event["metadata"]
-        arm_time = None
+        arm_time = arm_error = None
         if event_id.startswith("arm_") and event_id.endswith("_observation"):
             # Evaluated for every sample, also while not recording: the first
             # one selects the timestamp field for the process lifetime.
-            arm_time = source_time.joint_state(event_id, metadata)
+            try:
+                arm_time = source_time.joint_state(event_id, metadata)
+            except ValueError as error:
+                arm_error = error
 
         if not _in_episode(episode, metadata) or episode.error is not None:
             continue
         try:
+            if arm_error is not None:
+                raise arm_error
             _record(
                 event, arm_time, episode_writer, source_time, last_action_timestamps
             )
@@ -755,7 +757,9 @@ def _record(event, arm_time, writer, source_time, last_action_timestamps):
         and "new_position" in value.type.names
     ):
         value = value.field("new_position")
-    writer.write_row(path, event_id, value, metadata, timestamp=timestamp, bare=bare)
+    writer.write_row(
+        path, event_id, value, metadata, timestamp=timestamp, bare=bare, float32=True
+    )
 
 
 if __name__ == "__main__":
