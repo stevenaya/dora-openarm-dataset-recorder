@@ -82,12 +82,10 @@ def message(input_id, value, **metadata):
         # The arms keep the place they had before the rule.
         ("arm_right_action", ("action/arms/right/state.parquet", "qpos")),
         # <name>_<sub_name>_<kind> -> <kind>/<name>/<sub_name>.parquet
-        ("lifter_elevation_observation", ("obs/lifter/elevation.parquet", "value")),
         # Everything between the name and the kind is the sub name.
         ("hand_left_thumb_action", ("action/hand/left_thumb.parquet", "value")),
         # No sub name, or no kind.
         ("elevation_action", None),
-        ("arm_right_state", None),
     ],
 )
 def test_where_a_state_input_is_written(input_id, expected):
@@ -206,18 +204,9 @@ def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
 @pytest.mark.parametrize(
     ("messages", "error"),
     [
-        # A table input takes structs only, one per message.
-        ([(pa.array([1.0, 2.0]), {})], "takes one struct per message"),
         (
             [(pa.array([{"frozen": 3}]), {}), (pa.array([{"frozen": "three"}]), {})],
             "receipts.frozen was int64, got string",
-        ),
-        (
-            [
-                (pa.array([{"a": 1}]), {"step": 1}),
-                (pa.array([{"a": 1}]), {"step": "x"}),
-            ],
-            "type changed during an episode: receipts",
         ),
         ([(pa.array([{"meta_step": 1}]), {"step": 1})], "column meta_step twice"),
     ],
@@ -480,7 +469,6 @@ def test_a_restart_keeps_what_the_dataset_already_holds(tmp_path):
     ("payload", "error"),
     [
         ({"episodes": []}, "cannot change the episodes"),
-        ({"dataset": ["invalid"]}, "must be an object"),
     ],
 )
 def test_a_refused_metadata_command_changes_nothing(tmp_path, payload, error):

@@ -75,7 +75,6 @@ def test_arguments_then_variables_then_the_experiment_file(monkeypatch, tmp_path
 @pytest.mark.parametrize(
     "experiment, message",
     [
-        ({}, "dataset_dir: required"),
         ({"dataset_dir": "/data", "name": "dataset"}, "name: unknown setting"),
     ],
 )

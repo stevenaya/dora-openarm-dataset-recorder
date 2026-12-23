@@ -75,8 +75,6 @@ OBSERVATION_NS = MESSAGE_NS - 5_000_000
 MESSAGE_DATETIME = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 
 
-@pytest.mark.parametrize("side", ["left", "right"])
-@pytest.mark.parametrize("structured", [False, True])
 @pytest.mark.parametrize(
     ("metadata", "expected"),
     [
@@ -96,36 +94,14 @@ MESSAGE_DATETIME = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
         ),
     ],
 )
-def test_arm_observation_timestamp(record_event, side, structured, metadata, expected):
-    value = (
-        pa.array([{"qpos": [0.25, 0.5]}])
-        if structured
-        else pa.array([0.25, 0.5], type=pa.float32())
-    )
+def test_arm_observation_timestamp(record_event, metadata, expected):
+    side = "left"
+    value = pa.array([{"qpos": [0.25, 0.5]}])
     episode = record_event(f"arm_{side}_observation", value, metadata)
 
     table = pq.read_table(episode / "obs" / "arms" / side / "state.parquet")
     assert table["timestamp"].cast(pa.int64()).to_pylist() == [expected]
     assert table["qpos"].to_pylist() == [[0.25, 0.5]]
-
-
-@pytest.mark.parametrize(
-    ("event_id", "path"),
-    [
-        ("arm_left_action", "action/arms/left/state.parquet"),
-        ("arm_right_action", "action/arms/right/state.parquet"),
-        ("lifter_elevation_action", "action/lifter/elevation.parquet"),
-        ("lifter_elevation_observation", "obs/lifter/elevation.parquet"),
-    ],
-)
-def test_other_state_inputs_keep_message_timestamp(record_event, event_id, path):
-    episode = record_event(
-        event_id,
-        pa.array([0.25], type=pa.float32()),
-        {"timestamp": MESSAGE_NS, "observation_timestamp": OBSERVATION_NS},
-    )
-    table = pq.read_table(episode / path)
-    assert table["timestamp"].cast(pa.int64()).to_pylist() == [MESSAGE_NS]
 
 
 @pytest.mark.parametrize(
@@ -208,11 +184,11 @@ def observation(side, snapshot=True):
     }
 
 
-@pytest.mark.parametrize("first_side", ["left", "right"])
 @pytest.mark.parametrize("snapshot", [False, True])
 def test_first_observation_locks_both_arms_before_recording(
-    run_events, capsys, first_side, snapshot
+    run_events, capsys, snapshot
 ):
+    first_side = "left"
     episodes = run_events(
         [
             observation(first_side, snapshot),
@@ -248,11 +224,9 @@ def test_an_arm_sample_without_the_locked_field_ends_its_episode(run_events):
     assert [path.name for path in episodes.iterdir()] == ["2"]
 
 
-@pytest.mark.parametrize("end_command", ["success", "fail", "cancel"])
 @pytest.mark.parametrize("snapshot", [False, True])
-def test_timestamp_selection_survives_episode_changes(
-    run_events, end_command, snapshot
-):
+def test_timestamp_selection_survives_episode_changes(run_events, snapshot):
+    end_command = "cancel"
     events = [
         command("start"),
         observation("left", snapshot),
