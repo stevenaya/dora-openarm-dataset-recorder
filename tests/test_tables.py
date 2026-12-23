@@ -15,6 +15,7 @@
 """The Parquet tables of an episode: where each input goes and what a table holds."""
 
 import gc
+import json
 import pathlib
 import weakref
 
@@ -22,6 +23,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import yaml
 
 import dora_openarm_dataset_recorder.main as recorder
 from dora_openarm_dataset_recorder.main import DatasetWriter, Episode, state_output
@@ -32,6 +34,11 @@ class FakeNode:
     def __init__(self, events, inputs=()):
         self.events = iter(events)
         self.inputs = {name: "source/output" for name in inputs}
+        self.results = []
+
+    def send_output(self, name, value, metadata=None):
+        assert name == "result"
+        self.results.append(json.loads(value[0].as_py()))
 
     def next(self, timeout=None):
         return next(self.events, None)
@@ -40,7 +47,7 @@ class FakeNode:
         return {"nodes": []}
 
     def node_config(self):
-        return {"inputs": self.inputs}
+        return {"inputs": self.inputs, "outputs": ["result"]}
 
 
 @pytest.fixture
@@ -263,6 +270,84 @@ def test_an_episode_without_an_attempt_id_takes_every_message(run_events):
     episode = run_events(events) / "0"
 
     assert pq.read_table(episode / "tables/receipts.parquet").num_rows == 1
+
+
+# ── A message that cannot be recorded ────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("bad", "found"),
+    [
+        # Refused when it arrives.
+        ([message("table_receipts", pa.array([1.0, 2.0]))], "record"),
+        # A metadata entry of another type is found when the rows are staged,
+        # here by the command that ends the episode.
+        (
+            [
+                message("table_receipts", {"id": "x"}, step=1),
+                message("table_receipts", {"id": "y"}, step="two"),
+            ],
+            "success",
+        ),
+    ],
+)
+def test_a_bad_message_ends_its_episode_and_not_the_recorder(
+    monkeypatch, tmp_path, bad, found
+):
+    events = [
+        command("start", episode_number=1),
+        *bad,
+        message("table_receipts", {"id": "late"}),
+        command("success"),
+        command("success"),
+        command("cancel"),
+        command("start", episode_number=2),
+        message("table_receipts", {"id": "good"}),
+        command("success"),
+    ]
+    node = FakeNode(events)
+    monkeypatch.setenv("RECORDER_DATASET_DIR", str(tmp_path / "dataset"))
+    monkeypatch.setattr(recorder.dora, "Node", lambda: node)
+    recorder.main([])
+
+    # The sender of the commands is told once why, and each time it tries to save.
+    failed = [result for result in node.results if not result["ok"]]
+    assert [result["command"] for result in failed] == (
+        ["record", "success", "success"]
+        if found == "record"
+        else ["success", "success"]
+    )
+    assert all(result["episode_id"] == "1" for result in failed)
+    assert all("table_receipts" in result["error"] for result in failed)
+    assert all("cancel it" in result["error"] for result in failed[-2:])
+    # The next episode is recorded as usual.
+    dataset = tmp_path / "dataset"
+    metadata = yaml.safe_load((dataset / "metadata.yaml").read_text("utf-8"))
+    assert [episode["id"] for episode in metadata["episodes"]] == ["2"]
+    assert [path.name for path in (dataset / "episodes").iterdir()] == ["2"]
+    table = pq.read_table(dataset / "episodes/2/tables/receipts.parquet")
+    assert table["id"].to_pylist() == ["good"]
+
+
+def test_quit_leaves_an_episode_that_cannot_be_saved_as_it_is(monkeypatch, tmp_path):
+    events = [
+        command("start", episode_number=1),
+        message("table_receipts", pa.array([1.0, 2.0])),
+        command("quit"),
+        command("start", episode_number=2),
+    ]
+    node = FakeNode(events)
+    monkeypatch.setenv("RECORDER_DATASET_DIR", str(tmp_path / "dataset"))
+    monkeypatch.setattr(recorder.dora, "Node", lambda: node)
+    recorder.main([])
+
+    assert [(result["command"], result["ok"]) for result in node.results] == [
+        ("start", True),
+        ("record", False),
+        ("quit", False),
+    ]
+    episodes = tmp_path / "dataset" / "episodes"
+    assert [path.name for path in episodes.iterdir()] == [".partial-1"]
 
 
 # ── Staging on disk ──────────────────────────────────────────────────────────

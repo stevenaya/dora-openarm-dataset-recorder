@@ -292,6 +292,10 @@ Failure example:
 | `episode_id` | Included when an episode can be identified; encoded as a string |
 | `error` | Exception text on failure |
 
+One result is not the answer to a command: `"command": "record"` with
+`ok: false` says that a data message could not be recorded and that the open
+episode will not be saved (section 11.3).
+
 When `result` is not declared, the recorder performs the same operation but
 does not send an acknowledgment. The Evaluation UI reloads `metadata.yaml` only
 after acknowledgments, so that integration should always declare `result`.
@@ -801,6 +805,26 @@ If writing Parquet or metadata raises an exception while completing an episode:
 - The command result reports `ok: false`.
 - The main loop keeps the episode active, allowing the caller to retry
   completion or send `cancel`.
+
+If a data message of the open episode cannot be recorded (a table input that
+is not a struct, a column whose type changes, a camera frame without
+`encoding`, a write that fails):
+
+- The recorder keeps running; the episode takes no more data and is never
+  saved.
+- `result` reports `{"command": "record", "ok": false, "episode_id": ...,
+  "error": "<input>: <reason>"}` once, for the first such message.
+- `success` and `fail` are refused with the same reason; `cancel` removes the
+  episode, and the next `start` records as usual.
+- `quit` stops the recorder and leaves the episode under `.partial-<id>`; the
+  next startup moves it to `orphaned/`.
+
+A metadata entry whose type changes is found when the rows are staged, every
+512 rows or by the command that ends the episode; in the second case that
+command's own result carries the reason.
+
+An arm observation without the timestamp field its first sample selected
+still stops the recorder, whether or not an episode is open (section 6.1).
 
 ### 11.4 Process Interruption
 

@@ -32,7 +32,7 @@ import yaml
 from .config import RecorderConfig
 from .settings import SettingsUnusable, load
 from .source_time import SourceTime, to_ns
-from .table_spool import TableSpool
+from .table_spool import BadMessage, TableSpool
 
 
 @dataclass
@@ -44,6 +44,10 @@ class Episode:
     success: bool = False
     task_index: int = 0
     metadata: dict = field(default_factory=dict)
+    # Why the episode can no longer be saved: the first message that could
+    # not be recorded. Such an episode takes no more data and can only be
+    # cancelled.
+    error: str | None = None
 
 
 def state_output(input_id):
@@ -608,6 +612,8 @@ def _record_events(event_reader, dataset_writer, node):
                 elif command in ("success", "fail"):
                     if episode is None:
                         raise ValueError("no episode is active")
+                    if episode.error is not None:
+                        raise ValueError(_unsaved(episode))
                     episode_metadata = payload.get("episode", {})
                     if not isinstance(episode_metadata, dict):
                         raise ValueError("episode metadata must be an object")
@@ -627,6 +633,11 @@ def _record_events(event_reader, dataset_writer, node):
                 elif command == "metadata":
                     dataset_writer.update_metadata(payload)
                 elif command == "quit":
+                    if episode is not None and episode.error is not None:
+                        # Its directory stays as it is; the next start of the
+                        # recorder moves it to orphaned/.
+                        should_quit = True
+                        raise ValueError(_unsaved(episode))
                     if episode is not None:
                         episode_metadata = payload.get("episode", {})
                         if not isinstance(episode_metadata, dict):
@@ -642,7 +653,11 @@ def _record_events(event_reader, dataset_writer, node):
                 else:
                     raise ValueError("unknown command")
             except Exception as error:
-                print(f"Ignoring {command!r} command: {error}")
+                if isinstance(error, BadMessage) and episode is not None:
+                    # Found only now, when the last rows were staged.
+                    episode.error = str(error)
+                    error = _unsaved(episode)
+                print(f"Ignoring {command!r} command: {error}", flush=True)
                 _send_command_result(
                     node,
                     command,
@@ -652,8 +667,8 @@ def _record_events(event_reader, dataset_writer, node):
                 )
             else:
                 _send_command_result(node, command, True, result_episode_id)
-                if should_quit:
-                    break
+            if should_quit:
+                break
             continue
 
         if event_id == "ker_metadata":
@@ -662,65 +677,85 @@ def _record_events(event_reader, dataset_writer, node):
             dataset_writer.set_leader_ker_metadata(ker_metadata)
             continue
 
-        in_episode = _in_episode(episode, event["metadata"])
         metadata = event["metadata"]
-
-        if event_id.startswith("table_"):
-            if in_episode:
-                name = event_id.removeprefix("table_")
-                episode_writer.write_row(
-                    pathlib.Path("tables") / f"{name}.parquet",
-                    event_id,
-                    event["value"],
-                    metadata,
-                )
-            continue
-
-        if event_id.startswith("camera_"):
-            if in_episode:
-                episode_writer.write_camera_image(
-                    event_id.removeprefix("camera_"),
-                    event["value"],
-                    source_time.camera(event_id, metadata),
-                    metadata["encoding"],
-                )
-            continue
-
-        output = state_output(event_id)
-        if output is None:
-            continue
-        path, bare = output
-        is_action = event_id.endswith("_action")
-        timestamp = None
-        if event_id.startswith("arm_") and not is_action:
+        arm_time = None
+        if event_id.startswith("arm_") and event_id.endswith("_observation"):
             # Evaluated for every sample, also while not recording: the first
             # one selects the timestamp field for the process lifetime.
-            timestamp = source_time.joint_state(event_id, metadata)
+            arm_time = source_time.joint_state(event_id, metadata)
 
-        if not in_episode:
+        if not _in_episode(episode, metadata) or episode.error is not None:
             continue
-        if timestamp is None:
-            if is_action and "dispatch_timestamp" in metadata:
-                timestamp = to_ns(metadata["dispatch_timestamp"])
-            else:
-                timestamp = to_ns(metadata["timestamp"])
-        if is_action:
-            # A node that reports its last sent command on every request
-            # repeats it until the next one is sent.
-            if last_action_timestamps.get(event_id) == timestamp:
-                continue
-            last_action_timestamps[event_id] = timestamp
+        try:
+            _record(
+                event, arm_time, episode_writer, source_time, last_action_timestamps
+            )
+        except Exception as error:
+            # The episode is not saved, and the recorder goes on: the next
+            # episode may be fine, and the sender of the commands is told.
+            episode.error = f"{event_id}: {error}"
+            print(
+                f"Episode {episode.number} stops recording: {episode.error}", flush=True
+            )
+            _send_command_result(node, "record", False, episode.number, episode.error)
 
-        value = event["value"]
-        if (
-            event_id.startswith("arm_")
-            and isinstance(value, pa.StructArray)
-            and "new_position" in value.type.names
-        ):
-            value = value.field("new_position")
-        episode_writer.write_row(
-            path, event_id, value, metadata, timestamp=timestamp, bare=bare
+
+def _unsaved(episode):
+    return (
+        f"episode {episode.number} cannot be saved, cancel it: a message could "
+        f"not be recorded: {episode.error}"
+    )
+
+
+def _record(event, arm_time, writer, source_time, last_action_timestamps):
+    """Write one data message into the open episode."""
+    event_id, metadata = event["id"], event["metadata"]
+
+    if event_id.startswith("table_"):
+        name = event_id.removeprefix("table_")
+        writer.write_row(
+            pathlib.Path("tables") / f"{name}.parquet",
+            event_id,
+            event["value"],
+            metadata,
         )
+        return
+
+    if event_id.startswith("camera_"):
+        writer.write_camera_image(
+            event_id.removeprefix("camera_"),
+            event["value"],
+            source_time.camera(event_id, metadata),
+            metadata["encoding"],
+        )
+        return
+
+    output = state_output(event_id)
+    if output is None:
+        return
+    path, bare = output
+    timestamp = arm_time
+    is_action = event_id.endswith("_action")
+    if timestamp is None:
+        if is_action and "dispatch_timestamp" in metadata:
+            timestamp = to_ns(metadata["dispatch_timestamp"])
+        else:
+            timestamp = to_ns(metadata["timestamp"])
+    if is_action:
+        # A node that reports its last sent command on every request
+        # repeats it until the next one is sent.
+        if last_action_timestamps.get(event_id) == timestamp:
+            return
+        last_action_timestamps[event_id] = timestamp
+
+    value = event["value"]
+    if (
+        event_id.startswith("arm_")
+        and isinstance(value, pa.StructArray)
+        and "new_position" in value.type.names
+    ):
+        value = value.field("new_position")
+    writer.write_row(path, event_id, value, metadata, timestamp=timestamp, bare=bare)
 
 
 if __name__ == "__main__":

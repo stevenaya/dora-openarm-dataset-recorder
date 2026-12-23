@@ -133,6 +133,14 @@ writes `metadata.yaml` atomically. When the dataflow declares the optional `resu
 output, every command reports a JSON result containing `command`, `ok`, an optional
 `episode_id`, and an error message on failure.
 
+A data message that cannot be recorded (a table input that is not a struct, a
+column whose type changes, a camera frame without `encoding`, a full disk) ends
+its episode, not the recorder. The episode takes no more data and is never
+saved: `result` reports `{"command": "record", "ok": false}` with the input and
+the reason once, `success` and `fail` are refused with the same reason, and
+`cancel` removes the episode. The next `start` records as usual. `quit` leaves
+such an episode under `.partial-<id>`.
+
 Active episodes are written under `episodes/.partial-<id>` and then published under the
 final episode ID. Interrupted partial episodes and published directories missing from
 `metadata.yaml` are moved to `orphaned/` on the next startup.

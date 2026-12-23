@@ -9,6 +9,10 @@ import pyarrow.parquet as pq
 METADATA_PREFIX = "meta_"
 
 
+class BadMessage(ValueError):
+    """A message that cannot be a row of its table."""
+
+
 class TableSpool:
     """Collect one row per message, keeping at most one batch of them in memory.
 
@@ -47,7 +51,7 @@ class TableSpool:
         elif bare is not None and not isinstance(value, pa.StructArray):
             self._add(row, bare, value.to_pylist(), pa.list_(value.type))
         else:
-            raise ValueError(
+            raise BadMessage(
                 f"{self.name} takes one struct per message, got {value.type} "
                 f"with {len(value)} rows"
             )
@@ -59,7 +63,7 @@ class TableSpool:
 
     def _add(self, row, name, entry, type=None):
         if name in row:
-            raise ValueError(f"{self.name} gives the column {name} twice")
+            raise BadMessage(f"{self.name} gives the column {name} twice")
         row[name] = entry
         known = self.fields.get(name)
         # A null-typed column carries no type yet (the sender had only None).
@@ -72,13 +76,13 @@ class TableSpool:
             try:
                 type = pa.array([entry]).type
             except pa.ArrowException as error:
-                raise ValueError(
+                raise BadMessage(
                     f"{self.name} metadata cannot be the column {name}: {error}"
                 ) from error
         if untyped:
             self.fields[name] = type
         elif type != known and not pa.types.is_null(type):
-            raise ValueError(
+            raise BadMessage(
                 f"Column type changed during an episode: {self.name}.{name} "
                 f"was {known}, got {type}"
             )
@@ -94,7 +98,7 @@ class TableSpool:
         try:
             table = pa.Table.from_pylist(self.rows, schema=schema)
         except (pa.ArrowException, TypeError) as error:
-            raise ValueError(
+            raise BadMessage(
                 f"Column type changed during an episode: {self.name}: {error}"
             ) from error
         pq.write_table(table, temporary)
