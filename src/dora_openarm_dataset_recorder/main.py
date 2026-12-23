@@ -761,6 +761,7 @@ def main():
         if event_id == "policy_chunk":
             if (
                 episode is not None
+                and len(event["value"])  # Empty action messages may request an executor snapshot.
                 and event["metadata"].get("episode_attempt_id") == episode.attempt_id
             ):
                 event_metadata = event["metadata"]

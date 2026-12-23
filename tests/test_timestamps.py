@@ -90,6 +90,14 @@ OBSERVATION_NS = MESSAGE_NS - 5_000_000
 MESSAGE_DATETIME = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 
 
+def test_empty_policy_snapshot_request_is_not_recorded(record_event):
+    episode = record_event(
+        "policy_chunk", pa.array([], type=pa.list_(pa.float32())),
+        {"execution_plan_request": "snapshot"},
+    )
+    assert not (episode / "policy/chunks.parquet").exists()
+
+
 @pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize("structured", [False, True])
 @pytest.mark.parametrize(
