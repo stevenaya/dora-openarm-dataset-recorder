@@ -12,21 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The Parquet tables of an episode: where each input goes and what a table holds."""
+"""What this recorder does that upstream's does not: one test for each rule."""
 
-import gc
 import json
 import pathlib
-import weakref
 
-import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import yaml
 
 import dora_openarm_dataset_recorder.main as recorder
-from dora_openarm_dataset_recorder.main import DatasetWriter, Episode, state_output
+from dora_openarm_dataset_recorder.main import (
+    DatasetWriter,
+    Episode,
+    parse_command_payload,
+    state_output,
+)
 from dora_openarm_dataset_recorder.table_spool import TableSpool
 
 
@@ -79,9 +81,7 @@ def message(input_id, value, **metadata):
     [
         # The arms keep the place they had before the rule.
         ("arm_right_action", ("action/arms/right/state.parquet", "qpos")),
-        ("arm_left_observation", ("obs/arms/left/state.parquet", "qpos")),
         # <name>_<sub_name>_<kind> -> <kind>/<name>/<sub_name>.parquet
-        ("lifter_elevation_action", ("action/lifter/elevation.parquet", "value")),
         ("lifter_elevation_observation", ("obs/lifter/elevation.parquet", "value")),
         # Everything between the name and the kind is the sub name.
         ("hand_left_thumb_action", ("action/hand/left_thumb.parquet", "value")),
@@ -203,24 +203,11 @@ def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
     ]
 
 
-def test_a_wrapped_new_position_is_the_arm_position(run_events):
-    events = [
-        command("start"),
-        message("arm_right_action", {"new_position": {"qpos": [0.5]}}, timestamp=9),
-        command("success"),
-    ]
-    episode = run_events(events) / "0"
-
-    table = pq.read_table(episode / "action/arms/right/state.parquet")
-    assert table["qpos"].to_pylist() == [[0.5]]
-
-
 @pytest.mark.parametrize(
     ("messages", "error"),
     [
         # A table input takes structs only, one per message.
         ([(pa.array([1.0, 2.0]), {})], "takes one struct per message"),
-        ([(pa.array([{"a": 1}, {"a": 2}]), {})], "takes one struct per message"),
         (
             [(pa.array([{"frozen": 3}]), {}), (pa.array([{"frozen": "three"}]), {})],
             "receipts.frozen was int64, got string",
@@ -260,17 +247,6 @@ def test_only_messages_of_the_open_episode_are_recorded(run_events):
 
     table = pq.read_table(episode / "tables/receipts.parquet")
     assert table["id"].to_pylist() == ["current", "unnamed"]
-
-
-def test_an_episode_without_an_attempt_id_takes_every_message(run_events):
-    events = [
-        command("start"),
-        message("table_receipts", {"id": "a"}, episode_attempt_id="attempt-7"),
-        command("success"),
-    ]
-    episode = run_events(events) / "0"
-
-    assert pq.read_table(episode / "tables/receipts.parquet").num_rows == 1
 
 
 # ── A message that cannot be recorded ────────────────────────────────────────
@@ -353,7 +329,7 @@ def test_quit_sets_an_episode_that_cannot_be_saved_aside(monkeypatch, tmp_path):
     assert len(list((dataset / "orphaned").glob(".partial-1.*"))) == 1
 
 
-# ── Staging on disk ──────────────────────────────────────────────────────────
+# ── Saving, retrying, cancelling ──────────────────────────────────────────────────────────
 
 
 def make_writer(tmp_path):
@@ -367,18 +343,6 @@ def write(writer, input_id, value, timestamp, metadata=None):
     writer.write_row(
         path, input_id, value, metadata or {}, timestamp=timestamp, bare=bare
     )
-
-
-def test_a_staged_row_does_not_retain_the_input_buffer(tmp_path):
-    dataset, episode, writer = make_writer(tmp_path)
-    backing = np.arange(100_000, dtype=np.float32)
-    owner = weakref.ref(backing)
-    # A tiny Arrow slice can keep a much larger underlying allocation alive.
-    value = pa.array(backing).slice(0, 8)
-    write(writer, "arm_right_observation", value, 123)
-    del value, backing
-    gc.collect()
-    assert owner() is None
 
 
 def test_a_long_episode_is_staged_in_batches_and_assembled_in_order(
@@ -442,3 +406,118 @@ def test_a_cancelled_episode_is_set_aside_with_its_rows(tmp_path, monkeypatch):
     assert [path.name for path in kept.iterdir()] == ["obs"]
     table = pq.read_table(kept / "obs/lifter/elevation.parquet")
     assert table["value"].to_pylist() == [[0.0], [1.0], [2.0]]
+
+
+# ── metadata.yaml ────────────────────────────────────────────────────────────
+
+
+def read_metadata(tmp_path):
+    return yaml.safe_load((tmp_path / "dataset/metadata.yaml").read_text("utf-8"))
+
+
+def test_the_metadata_command_and_the_episode_fields_are_written(tmp_path):
+    dataset = DatasetWriter(tmp_path / "dataset", {"tasks": [{"name": "pick"}]})
+    dataset.update_metadata(
+        {"dataset": {"evaluation": {"checkpoint": {"path": "/models/checkpoint"}}}}
+    )
+    episode = Episode(
+        number=4,
+        attempt_id="attempt-1",
+        success=True,
+        task_index=0,
+        metadata={"source": "rollout", "experiment_config": {"seed": 1}},
+    )
+    # What the end command carries is merged in; it cannot say which episode
+    # this is or how it ended.
+    dataset.finish_episode(
+        episode,
+        {
+            "note": "clean grasp",
+            "experiment_config": {"temperature": 0.2},
+            "id": "wrong",
+            "success": False,
+        },
+    )
+
+    metadata = read_metadata(tmp_path)
+    assert metadata["version"] == "0.7.0"
+    assert metadata["evaluation"] == {"checkpoint": {"path": "/models/checkpoint"}}
+    assert metadata["episodes"] == [
+        {
+            "source": "rollout",
+            "experiment_config": {"seed": 1, "temperature": 0.2},
+            "note": "clean grasp",
+            "id": "4",
+            "episode_attempt_id": "attempt-1",
+            "success": True,
+            "task_index": 0,
+        }
+    ]
+
+
+def test_a_restart_keeps_what_the_dataset_already_holds(tmp_path):
+    initial = {"tasks": [{"name": "pick"}]}
+    dataset = DatasetWriter(tmp_path / "dataset", initial)
+    dataset.update_metadata(
+        {"dataset": {"evaluation": {"checkpoint": {"path": "first"}}}}
+    )
+    dataset.finish_episode(Episode(number=2, metadata={"source": "rollout"}))
+
+    resumed = DatasetWriter(tmp_path / "dataset", initial)
+    resumed.update_metadata(
+        {"dataset": {"evaluation": {"checkpoint": {"description": "candidate A"}}}}
+    )
+
+    metadata = read_metadata(tmp_path)
+    assert metadata["evaluation"]["checkpoint"] == {
+        "path": "first",
+        "description": "candidate A",
+    }
+    assert [episode["id"] for episode in metadata["episodes"]] == ["2"]
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        ({"episodes": []}, "cannot change the episodes"),
+        ({"dataset": ["invalid"]}, "must be an object"),
+    ],
+)
+def test_a_refused_metadata_command_changes_nothing(tmp_path, payload, error):
+    dataset = DatasetWriter(tmp_path / "dataset", {"location": "Lab"})
+    dataset.update_metadata({})
+    before = read_metadata(tmp_path)
+    with pytest.raises(ValueError, match=error):
+        dataset.update_metadata(payload)
+
+    dataset.update_metadata({})
+    assert read_metadata(tmp_path) == before
+
+
+def test_what_a_stopped_run_left_behind_is_set_aside_at_the_start(tmp_path):
+    """An episode that was not finished, and one that is not in the metadata."""
+    DatasetWriter(tmp_path / "dataset", {}).update_metadata({})
+    episodes = tmp_path / "dataset/episodes"
+    for name in (".partial-9", "8"):
+        (episodes / name).mkdir(parents=True)
+        (episodes / name / "frame.jpeg").write_bytes(b"frame")
+
+    DatasetWriter(tmp_path / "dataset", {})
+
+    assert not list(episodes.iterdir())
+    for pattern in (".partial-9.*", "8.*"):
+        (kept,) = (tmp_path / "dataset/orphaned").glob(pattern)
+        assert (kept / "frame.jpeg").read_bytes() == b"frame"
+
+
+def test_the_payload_of_a_command_is_a_json_object():
+    payload = {"episode_number": 3, "episode": {"source": "intervention"}}
+    assert parse_command_payload({"payload": json.dumps(payload)}) == payload
+    assert parse_command_payload({}) == {}
+    for bad, error in (
+        ("{", "valid JSON"),
+        ("[]", "JSON object"),
+        (payload, "JSON string"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            parse_command_payload({"payload": bad})

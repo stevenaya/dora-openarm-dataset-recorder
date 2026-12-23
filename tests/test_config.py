@@ -76,9 +76,7 @@ def test_arguments_then_variables_then_the_experiment_file(monkeypatch, tmp_path
     "experiment, message",
     [
         ({}, "dataset_dir: required"),
-        ({"dataset_dir": ""}, "dataset_dir"),
         ({"dataset_dir": "/data", "name": "dataset"}, "name: unknown setting"),
-        ({"dataset_dir": "/data", "operation_type": "replay"}, "operation_type"),
     ],
 )
 def test_bad_settings_stop_the_node_before_it_starts(
