@@ -202,7 +202,7 @@ def test_columns_widen_across_staged_batches(tmp_path, monkeypatch):
         message = {"chunk_id": str(index), "prior": None}
         if index == 4:
             message.update(prior=[[1.0]], frozen=2)
-        spool.append(pa.array([message]))
+        spool.append(pa.array([message]), {})
     spool.write_to(tmp_path / "out" / "requests.parquet")
 
     table = pq.read_table(tmp_path / "out" / "requests.parquet")

@@ -38,6 +38,59 @@ nodes:
 | `operation_type` | `"teleop"` | Recorded operation type: `"teleop"` or `"rollout"` |
 | `docker_image` | `null` | Stored as `model.docker_image` for rollouts |
 
+## Inputs
+
+The name of an input decides what the recorder does with it. An input with any
+other name stops the node at startup with an error naming it.
+
+| Input | Written to |
+| --- | --- |
+| `command` | Nothing: starts, ends and annotates episodes (see Commands) |
+| `arm_<side>_action`, `arm_<side>_observation` | `action/arms/<side>/state.parquet`, `obs/arms/<side>/state.parquet` |
+| `<name>_<sub_name>_action`, `<name>_<sub_name>_observation` | `action/<name>/<sub_name>.parquet`, `obs/<name>/<sub_name>.parquet` |
+| `table_<name>` | `tables/<name>.parquet` |
+| `camera_<name>` | `cameras/<name>/<timestamp>.<encoding>` |
+| `ker_metadata` | `equipment.leader.ker` in `metadata.yaml` |
+
+`<name>` is the part before the first underscore and `<sub_name>` everything
+up to `_action` or `_observation`: `lifter_elevation_action` is written to
+`action/lifter/elevation.parquet`.
+
+## Tables
+
+Every Parquet file is a table with one row per message, and its columns are
+what the messages carried:
+
+1. `timestamp`, in action and observation tables only (see Timestamps).
+2. The fields of the message, each with its Arrow type. A message is one
+   struct. For an action or observation input, an array that is not a struct
+   is one column: `qpos` for an arm, `value` for any other.
+3. One `meta_<key>` column for every entry of the message's Dora metadata,
+   among them `meta_timestamp`, the send time Dora attaches to every message.
+
+A column that a message lacks is null in that row, and a column that first
+appears later is null in the earlier rows. A column whose type changes within
+an episode stops the recorder, and so does a field with the name of a metadata
+column.
+
+A data message is recorded only while an episode is active. If both the message and the
+episode carry `episode_attempt_id` and the two differ, the message is dropped.
+
+Rollouts connect `table_policy_requests` and `table_executor_receipts`; a
+teleoperation dataflow connects no `table_` input and gets no `tables/` directory.
+The actions executor puts `chunk_id`, and `blended_chunk_id` while two chunks
+are blended, in the metadata of its commands; the arm node passes them on, so
+they are the `meta_chunk_id` and `meta_blended_chunk_id` columns of the arm
+action tables.
+
+An arm action table samples the arm driver's latest dispatched command once
+per state request, so it does not hold every command (see
+[the architecture notes](docs/recorder-architecture.md), section 8.1).
+
+Dataset format 0.7.0 holds every field and every metadata entry; up to 0.6.0
+an arm table held only `qpos`, `qvel`, `qtorque` and `pose` as `float32`
+lists, and an arm action table the two chunk columns without the prefix.
+
 ## Timestamps
 
 The timestamp of camera frames and arm observations is computed by
@@ -53,10 +106,9 @@ The first left/right arm observation selects `observation_timestamp` if present,
 otherwise `timestamp`, for both arms for the process lifetime, even before
 recording starts. The selected field must remain present; restart the recorder
 to select another field. Episode start/cancel/completion do not reset it.
-Arm actions use `dispatch_timestamp` when present, otherwise the source
-`timestamp` used by legacy and MuJoCo outputs. This selected time is stored and
-used for per-input, per-episode deduplication. Cameras and lifter inputs keep
-using `timestamp`; observation-field selection is independent.
+Actions use `dispatch_timestamp` when present, otherwise `timestamp`. An action
+with the time of the one before it on the same input is not recorded again.
+Observations of anything but an arm use `timestamp`.
 
 ## Commands
 
@@ -83,42 +135,20 @@ output, every command reports a JSON result containing `command`, `ok`, an optio
 
 Active episodes are written under `episodes/.partial-<id>` and then published under the
 final episode ID. Interrupted partial episodes and published directories missing from
-`metadata.yaml` are moved to `orphaned/` on the next startup. Repeated arm action
-snapshots are deduplicated per input and episode using the selected action time.
-
-Action Parquet files have nullable `chunk_id` and `blended_chunk_id` columns (since
-dataset format 0.5.0). Episode files written by 0.4.0 remain valid; readers should treat
-absent chunk columns as null. An action file samples the arm driver's latest dispatched
-command once per state request, so it does not hold every command (see
-[the architecture notes](docs/recorder-architecture.md), section 8.1).
-
-## Table inputs
-
-Every input named `table_<name>` becomes `episodes/<id>/tables/<name>.parquet`: one
-message is one row, and the columns are exactly the fields of the messages. The recorder
-knows nothing about their meaning. A message must be one struct; a field missing from a
-message is null in that row, and a field whose type changes stops the recorder. Rollouts
-connect `table_policy_requests` and `table_executor_receipts`; a teleoperation dataflow
-connects none and gets no `tables/` directory.
-
-A data message is recorded only while an episode is active. If both the message and the
-episode carry `episode_attempt_id` and the two differ, the message is dropped.
-
-Dataset format 0.6.0 replaces the 0.5.0 `policy/chunks.parquet` with these tables.
+`metadata.yaml` are moved to `orphaned/` on the next startup.
 
 ## Recording memory
 
-The live recorder copies the small arm/lifter numeric fields out of incoming Dora
-Arrow buffers immediately. Each state stream buffers at most 512 rows, then writes
-a batch below `episodes/.partial-<id>/.state-spool/`. This prevents a long episode
-from retaining all transport buffers in RAM. Camera images continue to be written
-as they arrive.
+Each table copies the values out of the incoming Dora Arrow buffers
+immediately and buffers at most 512 rows, then writes a batch below
+`episodes/.partial-<id>/.state-spool/`. This prevents a long episode from
+retaining all transport buffers in RAM. Camera images are written as they
+arrive.
 
-Completion assembles the same `state.parquet` / `elevation.parquet` files one batch
-at a time. Staged batches are removed after dataset metadata commits; they remain
-available for retry if completion fails. Cancellation removes the partial episode,
-including staged batches. This does not change the dataset schema or timestamps.
-Table rows are staged the same way, in batches of 64.
+Completion assembles each Parquet file one batch at a time. Staged batches are
+removed after dataset metadata commits; they remain available for retry if
+completion fails. Cancellation removes the partial episode, including staged
+batches.
 
 ## Legacy evaluation metadata
 

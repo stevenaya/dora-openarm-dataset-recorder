@@ -14,8 +14,6 @@
 
 import json
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 import yaml
 
@@ -63,7 +61,7 @@ def test_runtime_metadata_and_episode_fields_are_written(tmp_path):
     )
 
     metadata = _read_metadata(tmp_path)
-    assert metadata["version"] == "0.6.0"
+    assert metadata["version"] == "0.7.0"
     assert metadata["evaluation"]["checkpoint"]["path"] == "/models/checkpoint"
     assert metadata["episodes"] == [
         {
@@ -230,23 +228,11 @@ def test_published_episode_without_metadata_is_quarantined_on_resume(tmp_path):
     assert (quarantined[0] / "state.parquet").read_bytes() == b"data"
 
 
-def test_action_chunk_ids_are_written(tmp_path):
+def test_episode_attempt_id_is_written(tmp_path):
     writer = DatasetWriter(tmp_path / "dataset", {})
     episode = Episode(number=1, attempt_id="attempt-1")
-    episode.right_action_timestamps = [10, 20]
-    episode.right_actions = [
-        pa.array([{"qpos": [1.0, 2.0]}]),
-        pa.array([{"qpos": [3.0, 4.0]}]),
-    ]
-    episode.right_action_chunk_ids = ["chunk-1", None]
-    episode.right_action_blended_chunk_ids = ["chunk-0", None]
     episode_writer = writer.create_episode_writer(episode)
     writer.finish_episode(episode, writer=episode_writer)
-
-    episode_dir = tmp_path / "dataset" / "episodes" / "1"
-    actions = pq.read_table(episode_dir / "action" / "arms" / "right" / "state.parquet")
-    assert actions["chunk_id"].to_pylist() == ["chunk-1", None]
-    assert actions["blended_chunk_id"].to_pylist() == ["chunk-0", None]
 
     assert _read_metadata(tmp_path)["episodes"][0]["episode_attempt_id"] == (
         "attempt-1"

@@ -24,9 +24,6 @@ import json
 import os
 import pathlib
 import pyarrow as pa
-import pyarrow.parquet as pq
-import numpy as np
-from numpy.typing import ArrayLike
 import queue
 import shutil
 import threading
@@ -35,7 +32,6 @@ import yaml
 from .config import RecorderConfig
 from .settings import SettingsUnusable, load
 from .source_time import SourceTime, to_ns
-from .state_spool import StateSpool
 from .table_spool import TableSpool
 
 
@@ -49,29 +45,34 @@ class Episode:
     task_index: int = 0
     metadata: dict = field(default_factory=dict)
 
-    right_action_timestamps: ArrayLike = field(default_factory=list)
-    right_actions: ArrayLike = field(default_factory=list)
-    right_action_chunk_ids: ArrayLike = field(default_factory=list)
-    right_action_blended_chunk_ids: ArrayLike = field(default_factory=list)
-    right_observation_timestamps: ArrayLike = field(default_factory=list)
-    right_observations: ArrayLike = field(default_factory=list)
-    left_action_timestamps: ArrayLike = field(default_factory=list)
-    left_actions: ArrayLike = field(default_factory=list)
-    left_action_chunk_ids: ArrayLike = field(default_factory=list)
-    left_action_blended_chunk_ids: ArrayLike = field(default_factory=list)
-    left_observation_timestamps: ArrayLike = field(default_factory=list)
-    left_observations: ArrayLike = field(default_factory=list)
-    elevation_action_timestamps: ArrayLike = field(default_factory=list)
-    elevation_actions: ArrayLike = field(default_factory=list)
-    elevation_observation_timestamps: ArrayLike = field(default_factory=list)
-    elevation_observations: ArrayLike = field(default_factory=list)
+
+def state_output(input_id):
+    """Return where a state input is written and how its bare arrays are named.
+
+    ``<name>_<sub_name>_<action|observation>`` is written to
+    ``<action|obs>/<name>/<sub_name>.parquet`` and a message that is a bare
+    array, not a struct, is its ``value`` column. The arms keep the place and
+    the name they had before this rule: ``arm_<side>_<action|observation>`` is
+    written to ``<action|obs>/arms/<side>/state.parquet`` and a bare array is
+    ``qpos``. Any other input name gives None.
+    """
+    name, _, kind = input_id.rpartition("_")
+    device, _, part = name.partition("_")
+    if kind not in ("action", "observation") or not device or not part:
+        return None
+    directory = pathlib.Path("action" if kind == "action" else "obs")
+    if device == "arm":
+        return directory / "arms" / part / "state.parquet", "qpos"
+    return directory / device / f"{part}.parquet", "value"
 
 
-def extract_values(value: pa.Array, key: str) -> np.ndarray:
-    """Read `key` from a length-1 StructArray, or a flat array as-is."""
-    if pa.types.is_struct(value.type):
-        value = value.field(key)[0].values
-    return np.array(value, dtype=np.float32)
+def _recorded(input_id):
+    """Whether the recorder does something with an input of this name."""
+    return (
+        input_id in ("command", "ker_metadata")
+        or input_id.startswith(("camera_", "table_"))
+        or state_output(input_id) is not None
+    )
 
 
 class EpisodeWriter:
@@ -86,62 +87,17 @@ class EpisodeWriter:
         self._final_directory = episodes_directory / str(self._episode.number)
         self._base_directory.mkdir(parents=True)
         self._published = False
-        self._state_spools = {}
-        self._table_spools = {}
+        self._spools = {}
 
-    def write_state(self, event_id, value, timestamp, metadata):
-        """Copy small state values out of Dora and stage bounded disk batches."""
-        row = {"timestamp": timestamp}
-        schema = [("timestamp", pa.timestamp("ns"))]
-        list_type = pa.list_(pa.float32())
-        if event_id.startswith("arm_"):
-            _, side, kind = event_id.split("_")
-            output = pathlib.Path("action" if kind == "action" else "obs")
-            output = output / "arms" / side / "state.parquet"
-            if isinstance(value, pa.StructArray) and "new_position" in value.type.names:
-                value = value.field("new_position")
-            fields = (
-                [
-                    name
-                    for name in value.type.names
-                    if name in {"qpos", "qvel", "qtorque", "pose"}
-                ]
-                if isinstance(value, pa.StructArray)
-                else ["qpos"]
-            )
-            for name in fields:
-                # np.array owns its data; Arrow slices would retain the original
-                # Dora message and prevent the transport allocation being reused.
-                row[name] = extract_values(value, name)
-                schema.append((name, list_type))
-            if kind == "action":
-                for name in ("chunk_id", "blended_chunk_id"):
-                    row[name] = metadata.get(name)
-                    schema.append((name, pa.string()))
-        else:
-            kind = event_id.removeprefix("elevation_")
-            output = pathlib.Path("action" if kind == "action" else "obs")
-            output = output / "lifter" / "elevation.parquet"
-            row["value"] = np.array(value, dtype=np.float32)
-            schema.append(("value", list_type))
-        schema = pa.schema(schema)
-        spool = self._state_spools.get(output)
-        if spool is None:
-            spool = StateSpool(self._base_directory / ".state-spool" / event_id, schema)
-            self._state_spools[output] = spool
-        elif schema != spool.schema:
-            raise ValueError(f"State schema changed during an episode: {event_id}")
-        spool.append(row)
-
-    def write_table_row(self, name, value):
-        """Add one message of a ``table_<name>`` input to ``tables/<name>.parquet``."""
-        spool = self._table_spools.get(name)
+    def write_row(self, output, input_id, value, metadata, **options):
+        """Add one message of an input to the table at ``output`` in the episode."""
+        spool = self._spools.get(output)
         if spool is None:
             spool = TableSpool(
-                self._base_directory / ".state-spool" / f"table_{name}", name
+                self._base_directory / ".state-spool" / input_id, input_id
             )
-            self._table_spools[name] = spool
-        spool.append(value)
+            self._spools[output] = spool
+        spool.append(value, metadata, **options)
 
     def write_camera_image(self, name, image, timestamp, format):
         """Write an image from a camera."""
@@ -157,50 +113,8 @@ class EpisodeWriter:
 
     def finish(self):
         """Write all pending data and publish the completed episode directory."""
-        if self._episode.right_actions:
-            self._write_kinematic_state(
-                self._base_directory / "action" / "arms" / "right",
-                self._episode.right_action_timestamps,
-                self._episode.right_actions,
-                chunk_ids=self._episode.right_action_chunk_ids,
-                blended_chunk_ids=self._episode.right_action_blended_chunk_ids,
-            )
-        if self._episode.right_observations:
-            self._write_kinematic_state(
-                self._base_directory / "obs" / "arms" / "right",
-                self._episode.right_observation_timestamps,
-                self._episode.right_observations,
-            )
-        if self._episode.left_actions:
-            self._write_kinematic_state(
-                self._base_directory / "action" / "arms" / "left",
-                self._episode.left_action_timestamps,
-                self._episode.left_actions,
-                chunk_ids=self._episode.left_action_chunk_ids,
-                blended_chunk_ids=self._episode.left_action_blended_chunk_ids,
-            )
-        if self._episode.left_observations:
-            self._write_kinematic_state(
-                self._base_directory / "obs" / "arms" / "left",
-                self._episode.left_observation_timestamps,
-                self._episode.left_observations,
-            )
-        if self._episode.elevation_actions:
-            self._write_positions(
-                self._base_directory / "action" / "lifter" / "elevation.parquet",
-                self._episode.elevation_action_timestamps,
-                self._episode.elevation_actions,
-            )
-        if self._episode.elevation_observations:
-            self._write_positions(
-                self._base_directory / "obs" / "lifter" / "elevation.parquet",
-                self._episode.elevation_observation_timestamps,
-                self._episode.elevation_observations,
-            )
-        for output, spool in self._state_spools.items():
+        for output, spool in self._spools.items():
             spool.write_to(self._base_directory / output)
-        for name, spool in self._table_spools.items():
-            spool.write_to(self._base_directory / "tables" / f"{name}.parquet")
         os.replace(self._base_directory, self._final_directory)
         self._published = True
 
@@ -218,72 +132,11 @@ class EpisodeWriter:
             os.replace(self._final_directory, self._base_directory)
             self._published = False
 
-    def _write_positions(self, output_path, timestamps, positions):
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        list_type = pa.list_(pa.float32())
-        table = pa.table(
-            {
-                "timestamp": pa.array(timestamps, type=pa.timestamp("ns")),
-                "value": pa.array(positions, type=list_type),
-            }
-        )
-        pq.write_table(table, output_path)
-
-    def _write_kinematic_state(
-        self,
-        base_path,
-        timestamps,
-        states,
-        *,
-        chunk_ids=None,
-        blended_chunk_ids=None,
-    ):
-        output_path = base_path / "state.parquet"
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        list_type = pa.list_(pa.float32())
-        first = states[0]
-
-        if isinstance(first, pa.StructArray):
-            field_names = first.type.names
-            available_field_names = [
-                "qpos",
-                "qvel",
-                "qtorque",
-                "pose",
-            ]  # currently only support these fields
-            state_fields = {"timestamp": pa.array(timestamps, type=pa.timestamp("ns"))}
-            for field_name in field_names:
-                if field_name not in available_field_names:
-                    continue
-                state_fields[field_name] = pa.array(
-                    [extract_values(s, field_name) for s in states],
-                    type=list_type,
-                )
-            table = pa.table(state_fields)
-        else:
-            # if the observation is not a struct, it should be qpos.
-            table = pa.table(
-                {
-                    "timestamp": pa.array(timestamps, type=pa.timestamp("ns")),
-                    "qpos": pa.array(states, type=list_type),
-                }
-            )
-        if chunk_ids is not None:
-            table = table.append_column(
-                "chunk_id", pa.array(chunk_ids, type=pa.string())
-            )
-            table = table.append_column(
-                "blended_chunk_id",
-                pa.array(blended_chunk_ids, type=pa.string()),
-            )
-        pq.write_table(table, output_path)
-
 
 class DatasetWriter:
     """Write a dataset."""
 
-    _VERSION = "0.6.0"
+    _VERSION = "0.7.0"
     _RESERVED_ROOT_FIELDS = {"version", "episodes"}
 
     def __init__(self, dataset_dir, metadata):
@@ -691,6 +544,14 @@ def main(args=None):
         with open(settings.metadata_file, encoding="utf-8") as f:
             metadata = yaml.safe_load(f) or {}
     _collect_dynamic_metadata(metadata, settings, node)
+    unknown = sorted(
+        name for name in node.node_config()["inputs"] if not _recorded(name)
+    )
+    if unknown:
+        raise SystemExit(
+            f"Inputs the recorder does not record: {', '.join(unknown)}. A state "
+            "input is named <name>_<sub_name>_action or <name>_<sub_name>_observation."
+        )
     dataset_writer = DatasetWriter(settings.dataset_dir, metadata)
     event_reader = EventReader(node)
     try:
@@ -802,51 +663,64 @@ def _record_events(event_reader, dataset_writer, node):
             continue
 
         in_episode = _in_episode(episode, event["metadata"])
+        metadata = event["metadata"]
 
         if event_id.startswith("table_"):
             if in_episode:
-                episode_writer.write_table_row(
-                    event_id.removeprefix("table_"), event["value"]
+                name = event_id.removeprefix("table_")
+                episode_writer.write_row(
+                    pathlib.Path("tables") / f"{name}.parquet",
+                    event_id,
+                    event["value"],
+                    metadata,
                 )
             continue
 
+        if event_id.startswith("camera_"):
+            if in_episode:
+                episode_writer.write_camera_image(
+                    event_id.removeprefix("camera_"),
+                    event["value"],
+                    source_time.camera(event_id, metadata),
+                    metadata["encoding"],
+                )
+            continue
+
+        output = state_output(event_id)
+        if output is None:
+            continue
+        path, bare = output
+        is_action = event_id.endswith("_action")
         timestamp = None
-        if event_id in ("arm_right_observation", "arm_left_observation"):
+        if event_id.startswith("arm_") and not is_action:
             # Evaluated for every sample, also while not recording: the first
             # one selects the timestamp field for the process lifetime.
-            timestamp = source_time.joint_state(event_id, event["metadata"])
+            timestamp = source_time.joint_state(event_id, metadata)
 
         if not in_episode:
             continue
         if timestamp is None:
-            if event_id.startswith("camera_"):
-                timestamp = source_time.camera(event_id, event["metadata"])
-            elif (
-                event_id in {"arm_right_action", "arm_left_action"}
-                and "dispatch_timestamp" in event["metadata"]
-            ):
-                timestamp = to_ns(event["metadata"]["dispatch_timestamp"])
+            if is_action and "dispatch_timestamp" in metadata:
+                timestamp = to_ns(metadata["dispatch_timestamp"])
             else:
-                timestamp = to_ns(event["metadata"]["timestamp"])
-        if event_id in {"arm_right_action", "arm_left_action"}:
+                timestamp = to_ns(metadata["timestamp"])
+        if is_action:
+            # A node that reports its last sent command on every request
+            # repeats it until the next one is sent.
             if last_action_timestamps.get(event_id) == timestamp:
                 continue
             last_action_timestamps[event_id] = timestamp
 
-        # Main process
-        if event_id.startswith("arm_"):
-            episode_writer.write_state(
-                event_id, event["value"], timestamp, event["metadata"]
-            )
-        elif event_id.startswith("elevation_"):
-            episode_writer.write_state(
-                event_id, event["value"], timestamp, event["metadata"]
-            )
-        elif event_id.startswith("camera_"):
-            name = event_id.removeprefix("camera_")
-            image = event["value"]
-            format = event["metadata"]["encoding"]
-            episode_writer.write_camera_image(name, image, timestamp, format)
+        value = event["value"]
+        if (
+            event_id.startswith("arm_")
+            and isinstance(value, pa.StructArray)
+            and "new_position" in value.type.names
+        ):
+            value = value.field("new_position")
+        episode_writer.write_row(
+            path, event_id, value, metadata, timestamp=timestamp, bare=bare
+        )
 
 
 if __name__ == "__main__":

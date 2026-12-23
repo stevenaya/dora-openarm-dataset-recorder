@@ -114,8 +114,8 @@ def test_arm_observation_timestamp(record_event, side, structured, metadata, exp
     [
         ("arm_left_action", "action/arms/left/state.parquet"),
         ("arm_right_action", "action/arms/right/state.parquet"),
-        ("elevation_action", "action/lifter/elevation.parquet"),
-        ("elevation_observation", "obs/lifter/elevation.parquet"),
+        ("lifter_elevation_action", "action/lifter/elevation.parquet"),
+        ("lifter_elevation_observation", "obs/lifter/elevation.parquet"),
     ],
 )
 def test_other_state_inputs_keep_message_timestamp(record_event, event_id, path):
@@ -187,8 +187,11 @@ def test_commanded_position_uses_dispatch_time_and_deduplicates(run_events, side
         OBSERVATION_NS + 1,
     ]
     assert table["qpos"].to_pylist() == [[0.25, 0.5], [0.25, 0.5]]
-    assert table["chunk_id"].to_pylist() == ["chunk-a", "chunk-a"]
-    assert table["blended_chunk_id"].to_pylist() == ["chunk-before", "chunk-before"]
+    assert table["meta_chunk_id"].to_pylist() == ["chunk-a", "chunk-a"]
+    assert table["meta_blended_chunk_id"].to_pylist() == [
+        "chunk-before",
+        "chunk-before",
+    ]
 
 
 def test_legacy_command_keeps_source_timestamp(record_event):
@@ -301,8 +304,8 @@ def test_locked_arm_field_does_not_affect_other_inputs(run_events):
     outputs = {
         "arm_left_action": "action/arms/left/state.parquet",
         "arm_right_action": "action/arms/right/state.parquet",
-        "elevation_action": "action/lifter/elevation.parquet",
-        "elevation_observation": "obs/lifter/elevation.parquet",
+        "lifter_elevation_action": "action/lifter/elevation.parquet",
+        "lifter_elevation_observation": "obs/lifter/elevation.parquet",
     }
     events = [observation("left"), command("start")]
     for event_id in outputs:
@@ -336,29 +339,3 @@ def test_locked_arm_field_does_not_affect_other_inputs(run_events):
         assert table["timestamp"].cast(pa.int64()).to_pylist() == [MESSAGE_NS]
     # The camera's own field is its own as well: its frame says when it was taken.
     assert (episode / "cameras" / "head" / f"{OBSERVATION_NS}.jpg").is_file()
-
-
-def test_arm_action_ignores_unknown_and_list_valued_metadata(run_events):
-    """The executor may add keys; only the ones the recorder reads matter."""
-    events = [
-        command("start"),
-        {
-            "type": "INPUT",
-            "id": "arm_right_action",
-            "value": pa.array([{"qpos": [0.25, 0.5]}]),
-            "metadata": {
-                "timestamp": MESSAGE_DATETIME,
-                "dispatch_timestamp": OBSERVATION_NS,
-                "chunk_id": "chunk-a",
-                "executor_received_timestamp_ns": MESSAGE_NS + 3,
-                "row_timestamps_ns": [MESSAGE_NS + 1, MESSAGE_NS + 2],
-                "takeover_timestamp_ns": MESSAGE_NS + 1,
-            },
-        },
-        command("success"),
-    ]
-    episode = run_events(events) / "0"
-
-    actions = pq.read_table(episode / "action" / "arms" / "right" / "state.parquet")
-    assert actions.column_names == ["timestamp", "qpos", "chunk_id", "blended_chunk_id"]
-    assert actions["timestamp"].cast(pa.int64()).to_pylist() == [OBSERVATION_NS]

@@ -1,7 +1,7 @@
 # OpenArm Dataset Recorder Architecture and Data Format
 
 This document describes the current implementation of
-`dora-openarm-dataset-recorder` (data format 0.6.0). It covers runtime responsibilities,
+`dora-openarm-dataset-recorder` (data format 0.7.0). It covers runtime responsibilities,
 the episode lifecycle, the Dora event protocol, persistence and recovery,
 metadata ownership, Parquet schemas, and the protection boundaries that the
 implementation does and does not provide.
@@ -120,20 +120,24 @@ Dynamic metadata follows these rules:
 
 ### 4.1 Input Overview
 
-Input names are selected by the dataflow, but the recorder interprets the
-following exact names and prefixes:
+The name of an input decides what the recorder does with it:
 
 | Input | Required | Purpose | Important metadata |
 | --- | --- | --- | --- |
 | `command` | Required for lifecycle control | `start/success/fail/cancel/metadata/quit` | Optional `payload` |
-| `arm_right_action` | Optional | Final right-arm action | `timestamp`, optional chunk fields |
-| `arm_left_action` | Optional | Final left-arm action | `timestamp`, optional chunk fields |
-| `arm_*_observation` | Optional | Arm observation | Locked `observation_timestamp` or legacy `timestamp` |
-| `elevation_action` | Optional | Lifter action | `timestamp` |
-| `elevation_observation` | Optional | Lifter observation | `timestamp` |
+| `arm_<side>_action` | Optional | Final arm action | `dispatch_timestamp` or `timestamp` |
+| `arm_<side>_observation` | Optional | Arm observation | Locked `observation_timestamp` or legacy `timestamp` |
+| `<name>_<sub_name>_action` | Optional | Action of any other device | `dispatch_timestamp` or `timestamp` |
+| `<name>_<sub_name>_observation` | Optional | Observation of any other device | `timestamp` |
 | `camera_*` | Optional | Encoded image | Locked `observation_timestamp` or `timestamp`; `encoding` |
 | `table_<name>` | Optional | One row of `tables/<name>.parquet` per message | Optional `episode_attempt_id` |
 | `ker_metadata` | Optional | KER leader firmware and hardware information | No additional requirement |
+
+`<name>` is the part before the first underscore and `<sub_name>` everything
+up to `_action` or `_observation`; the lifter is `lifter_elevation_action` and
+`lifter_elevation_observation`. An input with any other name stops the node at
+startup with an error naming it: a state input the recorder would silently
+skip is a file missing from every episode.
 
 A dataflow may declare only the inputs it actually uses. In particular, a pure
 teleoperation collection flow declares no `table_*` input. Omitting them does
@@ -375,10 +379,10 @@ Arm observations lock `observation_timestamp` (or legacy `timestamp`) on the
 first observation for both arms for the entire process, including before an
 episode starts. A later missing selected field raises an error. Arm actions use
 `dispatch_timestamp` when present, falling back to `timestamp` for legacy and
-MuJoCo outputs. Each camera locks `observation_timestamp` (when the camera
+MuJoCo outputs; so do the actions of any other device. Each camera locks `observation_timestamp` (when the camera
 driver took the frame) or `timestamp` on its first recorded frame, for itself
-and for the entire process; a later frame without it raises an error. Lifter
-events use `timestamp`.
+and for the entire process; a later frame without it raises an error.
+Observations of anything but an arm use `timestamp`.
 
 - A `datetime.datetime` supplied by Dora is converted to POSIX nanoseconds.
 - A numeric timestamp is passed directly to the Arrow `timestamp[ns]` column.
@@ -388,15 +392,15 @@ A timestamp in an output file is the timestamp attached to the corresponding
 input event. It does not guarantee that a physical action had finished
 executing at that time.
 
-Table inputs have no recorder timestamp: a table holds exactly the fields of
-its messages, so any time a reader needs must be one of those fields.
+Table inputs have no `timestamp` column. Like every table they have
+`meta_timestamp`, the send time Dora attaches to the message (section 6.3).
 
 ### 6.2 Action Deduplication
 
 Arm actions commonly come from `commanded_position` (physical arm) or
 `latest_command_<side>` (MuJoCo), which may repeat the same command. The recorder
-stores the last selected action time independently for `arm_right_action` and
-`arm_left_action`. Physical snapshots use the stable `dispatch_timestamp`, not
+stores the last selected action time independently for every action input.
+Physical snapshots use the stable `dispatch_timestamp`, not
 the timestamp of each snapshot publication:
 
 ```text
@@ -412,20 +416,31 @@ This is not a global set of seen timestamps. The sequence `10, 11, 10` records
 all three values. Its purpose is to remove duplicate latest-command snapshots,
 not to reorder or clean out-of-order events.
 
-Observation, camera, lifter, and table events do not use this
-deduplication rule.
+Observation, camera, and table events do not use this deduplication rule.
 
-### 6.3 Arm Value Compatibility
+### 6.3 What a Table Holds
 
-Arm inputs support two main representations:
+Every Parquet file of an episode is a table with one row per message. The
+recorder does not choose the columns; they are what the messages carried:
 
-1. A `StructArray`, from which the writer preserves supported `qpos`, `qvel`,
-   `qtorque`, and `pose` fields.
-2. A non-struct array, which is written as `qpos`.
+1. `timestamp`, in action and observation tables only (section 6.1).
+2. The fields of the message, each with its Arrow type, in order of first
+   appearance. A message is a struct array of length one. For an action or
+   observation input, an array that is not a struct is one column: `qpos` for
+   an arm, `value` for any other. If an arm message contains `new_position`,
+   that field is the message; this supports nodes whose output wraps a command
+   envelope around the final position.
+3. One `meta_<key>` column for every entry of the event metadata. Dora itself
+   attaches `timestamp`, the send time, so every table has `meta_timestamp`.
 
-If a `StructArray` contains `new_position`, the main loop extracts that field
-first. This supports nodes whose output wraps both a command envelope and the
-final position. All motion values are ultimately converted to `float32` lists.
+- A column that first appears in a later message is null in the earlier rows.
+  A column missing from a message is null in that row. A null-typed column
+  (the sender had only `None`) takes its type from the first typed message.
+- A column whose type changes within an episode raises an error and stops the
+  recorder. So does a field with the name of a metadata column.
+- Rows are staged in batches of 512 and assembled into the Parquet file at
+  completion. No file is created for an input without messages, and a
+  cancelled episode leaves none.
 
 ### 6.4 Episode Membership and Table Inputs
 
@@ -444,24 +459,9 @@ arrive late (a policy node answering after the episode ended, an executor
 acknowledging a chunk of the previous episode) puts `episode_attempt_id` in the
 event metadata, and such a message never enters another episode.
 
-Every input named `table_<name>` is a table input. The recorder does not know
-what the rows mean:
-
-- One message is one row. Its value must be a struct array of length one;
-  anything else raises an error.
-- The columns are exactly the fields of the messages, with their Arrow types,
-  in order of first appearance. The recorder adds, renames, and removes
-  nothing; `episode_attempt_id` in the event metadata is used for membership
-  only and is not stored.
-- A field that first appears in a later message is null in the earlier rows. A
-  field missing from a message is null in that row. A null-typed field (the
-  sender had only `None`) takes its type from the first typed message.
-- A field whose type changes within an episode raises an error and stops the
-  recorder, as a changed state schema does.
-- Rows are staged in batches of 64 and assembled into
-  `episodes/<id>/tables/<name>.parquet` at completion. No `tables/` directory
-  is created for an episode without table messages, and a cancelled episode
-  leaves none.
+Every input named `table_<name>` is written to
+`episodes/<id>/tables/<name>.parquet`. The recorder does not know what the
+rows mean, and a table input takes structs only.
 
 The standard rollout dataflow connects two tables:
 
@@ -472,7 +472,8 @@ The standard rollout dataflow connects two tables:
 
 Their columns are defined by the policy node and the actions executor. Rows of
 the two tables and the action rows are joined by the chunk id: `reply.chunk_id`
-in the request table, `chunk_id` in the other two.
+in the request table, `chunk_id` in the receipt table, `meta_chunk_id` in the
+arm action tables.
 
 ### 6.5 KER Metadata
 
@@ -532,7 +533,7 @@ During collection, the directory is named `.partial-<id>`. Completion uses
 partial and final directories share the same `episodes/` parent, avoiding a
 cross-filesystem move.
 
-## 8. Data Format 0.6.0
+## 8. Data Format 0.7.0
 
 ### 8.1 Arm Action
 
@@ -542,19 +543,16 @@ Path:
 episodes/<id>/action/arms/<left|right>/state.parquet
 ```
 
-| Column | Arrow type | Nullable | Meaning |
-| --- | --- | --- | --- |
-| `timestamp` | `timestamp[ns]` | No | Dora event timestamp |
-| `qpos` | `list<float32>` | Depends on input | Joint position or non-struct input |
-| `qvel` | `list<float32>` | Depends on input | Optional joint velocity |
-| `qtorque` | `list<float32>` | Depends on input | Optional joint torque |
-| `pose` | `list<float32>` | Depends on input | Optional pose |
-| `chunk_id` | `string` | Yes | Policy chunk that produced this action |
-| `blended_chunk_id` | `string` | Yes | Previous chunk associated through blending |
+The columns are those of section 6.3. With the standard rollout dataflow:
 
-Only supported motion fields actually present in the input are written. Action
-files produced by the standard runtime since 0.5.0 always include the two nullable
-chunk columns; teleoperation actions usually contain null in every row.
+| Column | Arrow type | Meaning |
+| --- | --- | --- |
+| `timestamp` | `timestamp[ns]` | When the driver dispatched the command |
+| `qpos` | `list<float32>` | Commanded joint positions |
+| `meta_chunk_id` | `string` | Policy chunk that produced this action; null under teleoperation |
+| `meta_blended_chunk_id` | `string` | Previous chunk, while the two are blended; otherwise null |
+| `meta_dispatch_timestamp` | `int64` | The time in `timestamp`, as the arm node gave it |
+| `meta_...` | | Every other metadata entry of the message |
 
 An action file is a sample of the commands, not a log of every one. The arm
 driver publishes its latest dispatched command once per state request, so two
@@ -571,8 +569,9 @@ Path:
 episodes/<id>/obs/arms/<left|right>/state.parquet
 ```
 
-Motion fields match arm action files, but observations do not include
-`chunk_id` or `blended_chunk_id`.
+The columns are those of section 6.3: `timestamp`, every field of the arm
+node's state (`qpos`, `qvel`, `qtorque`, temperatures, motor status, bus
+state), and the metadata entries.
 
 ### 8.3 Lifter
 
@@ -583,10 +582,17 @@ episodes/<id>/action/lifter/elevation.parquet
 episodes/<id>/obs/lifter/elevation.parquet
 ```
 
+The inputs are `lifter_elevation_action` and `lifter_elevation_observation`.
+
 | Column | Arrow type | Meaning |
 | --- | --- | --- |
 | `timestamp` | `timestamp[ns]` | Dora event timestamp |
 | `value` | `list<float32>` | Elevation value |
+| `meta_...` | | Every metadata entry of the message |
+
+Any other `<name>_<sub_name>_action` or `<name>_<sub_name>_observation` input
+is written the same way to `action/<name>/<sub_name>.parquet` or
+`obs/<name>/<sub_name>.parquet`.
 
 ### 8.4 Tables
 
@@ -596,8 +602,7 @@ Path:
 episodes/<id>/tables/<name>.parquet
 ```
 
-The schema is whatever the `table_<name>` messages carried (section 6.4); the
-recorder defines no column.
+The columns are those of section 6.3, without `timestamp`.
 
 ### 8.5 Camera Images
 
@@ -614,6 +619,10 @@ so they do not all need to remain in memory.
 
 ### 8.6 Compatibility with Earlier Versions
 
+Version 0.7.0 holds every field and every metadata entry of a message. Up to
+0.6.0 an arm table held only `qpos`, `qvel`, `qtorque` and `pose`, converted to
+`float32` lists, an arm action table held `chunk_id` and `blended_chunk_id`
+without the `meta_` prefix, and no table held any other metadata.
 Version 0.6.0 replaces `policy/chunks.parquet` with `tables/`. Version 0.5.0
 added the nullable `chunk_id` and `blended_chunk_id` columns of arm action
 files and the optional `policy/chunks.parquet`.
@@ -624,6 +633,7 @@ contain:
 - 0.4.0 action files without chunk columns.
 - 0.5.0 episodes with `policy/chunks.parquet` and no `tables/`.
 - 0.6.0 episodes with `tables/` and no `policy/`.
+- 0.7.0 episodes with `meta_` columns.
 
 Downstream readers must materialize missing columns as null rather than assume
 that every Parquet file in one dataset has an identical physical schema. This
@@ -634,7 +644,7 @@ repository writes data but does not provide a unified compatibility reader.
 ### 9.1 Example
 
 ```yaml
-version: 0.6.0
+version: 0.7.0
 location: Lab
 operator: Tester
 operation_type: rollout
@@ -940,7 +950,7 @@ Current tests cover:
 - In-memory rollback after metadata write failure.
 - Directory rollback after episode publication failure.
 - Startup isolation of partial and unregistered final directories.
-- Action chunk columns.
+- State tables: where each input is written, every field and metadata entry kept.
 - Table inputs: message-defined columns, episode membership, type changes.
 - Strict JSON-object parsing for command payloads.
 - Legacy evaluation metadata merge, backup, archive, and dry-run behavior.

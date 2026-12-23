@@ -1,51 +1,87 @@
-"""Row tables whose columns come from the messages, staged like state streams."""
+"""Tables whose columns come from the messages, staged on disk until an episode is committed."""
 
 import os
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+# Before the name of every column that holds a metadata entry of the message.
+METADATA_PREFIX = "meta_"
+
 
 class TableSpool:
-    """Collect one struct per message into a table the recorder knows nothing about.
+    """Collect one row per message, keeping at most one batch of them in memory.
 
-    The columns are exactly the fields of the messages. A field that a message
-    lacks is null in that row; a field that first appears later is null in the
-    earlier rows. A field whose type changes is an error, as for state streams.
+    The columns of a row are ``timestamp`` when one is given, then the fields
+    of the message, then one ``meta_<key>`` column for every entry of its
+    metadata. A column that a row lacks is null in that row; a column that
+    first appears later is null in the earlier rows. A column whose type
+    changes is an error.
     """
 
-    BATCH_ROWS = 64
+    BATCH_ROWS = 512
 
     def __init__(self, directory, name):
-        """Initialize an empty table; the first message supplies the columns."""
+        """Initialize an empty table; the messages supply the columns."""
         self.directory = directory
         self.name = name
         self.fields = {}
         self.rows = []
         self.batches = 0
 
-    def append(self, value):
-        """Stage one message: a struct array holding exactly one row."""
-        if not isinstance(value, pa.StructArray) or len(value) != 1:
+    def append(self, value, metadata, *, timestamp=None, bare=None):
+        """Stage one message as one row.
+
+        The message is one struct; where ``bare`` names a column, an array
+        that is not a struct is taken as the one value of that column.
+        """
+        row = {}
+        if timestamp is not None:
+            self._add(row, "timestamp", timestamp, pa.timestamp("ns"))
+        # as_py() and to_pylist() copy; an Arrow slice would retain the Dora
+        # message and prevent the transport allocation being reused.
+        if isinstance(value, pa.StructArray) and len(value) == 1:
+            entries = value[0].as_py()
+            for field in value.type:
+                self._add(row, field.name, entries[field.name], field.type)
+        elif bare is not None and not isinstance(value, pa.StructArray):
+            self._add(row, bare, value.to_pylist(), pa.list_(value.type))
+        else:
             raise ValueError(
-                f"Table input {self.name} takes one struct per message, got "
-                f"{value.type} with {len(value)} rows"
+                f"{self.name} takes one struct per message, got {value.type} "
+                f"with {len(value)} rows"
             )
-        for field in value.type:
-            known = self.fields.get(field.name)
-            # A null-typed field carries no type yet (the sender had only None).
-            if known is None or pa.types.is_null(known):
-                self.fields[field.name] = field.type
-            elif field.type != known and not pa.types.is_null(field.type):
-                raise ValueError(
-                    f"Column type changed during an episode: {self.name}.{field.name} "
-                    f"was {known}, got {field.type}"
-                )
-        # take() copies into owned buffers; a slice would retain the Dora message
-        # and prevent the transport allocation being reused.
-        self.rows.append(pa.Table.from_struct_array(value.take(pa.array([0]))))
+        for key, entry in metadata.items():
+            self._add(row, f"{METADATA_PREFIX}{key}", entry)
+        self.rows.append(row)
         if len(self.rows) >= self.BATCH_ROWS:
             self.flush()
+
+    def _add(self, row, name, entry, type=None):
+        if name in row:
+            raise ValueError(f"{self.name} gives the column {name} twice")
+        row[name] = entry
+        known = self.fields.get(name)
+        # A null-typed column carries no type yet (the sender had only None).
+        untyped = known is None or pa.types.is_null(known)
+        if type is None:
+            # A metadata entry: its first value gives the type of its column,
+            # and flush() refuses a later value of another type.
+            if not untyped:
+                return
+            try:
+                type = pa.array([entry]).type
+            except pa.ArrowException as error:
+                raise ValueError(
+                    f"{self.name} metadata cannot be the column {name}: {error}"
+                ) from error
+        if untyped:
+            self.fields[name] = type
+        elif type != known and not pa.types.is_null(type):
+            raise ValueError(
+                f"Column type changed during an episode: {self.name}.{name} "
+                f"was {known}, got {type}"
+            )
 
     def flush(self):
         """Write pending rows; retain them if the write fails."""
@@ -54,9 +90,14 @@ class TableSpool:
         self.directory.mkdir(parents=True, exist_ok=True)
         target = self.directory / f"{self.batches}.parquet"
         temporary = target.with_suffix(".tmp")
-        pq.write_table(
-            pa.concat_tables(self.rows, promote_options="default"), temporary
-        )
+        schema = pa.schema(list(self.fields.items()))
+        try:
+            table = pa.Table.from_pylist(self.rows, schema=schema)
+        except (pa.ArrowException, TypeError) as error:
+            raise ValueError(
+                f"Column type changed during an episode: {self.name}: {error}"
+            ) from error
+        pq.write_table(table, temporary)
         os.replace(temporary, target)
         self.batches += 1
         self.rows.clear()
