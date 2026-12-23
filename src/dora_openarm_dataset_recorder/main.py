@@ -27,7 +27,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import numpy as np
 from numpy.typing import ArrayLike
+import queue
 import shutil
+import threading
 import yaml
 
 from .config import RecorderConfig
@@ -575,6 +577,62 @@ class FrequencyDetector:
                 return self.detect(next_input)
 
 
+class EventReader:
+    """Read events from a node on a background thread.
+
+    Writing an episode blocks the main loop for a while. If nobody reads
+    the node meanwhile, its event channel fills up and dora drops the
+    inputs that arrive, including the next `start` command. This keeps
+    reading and queues the events in the order they arrived.
+
+    Call `finish()` before exiting. Python crashes with SIGSEGV if it
+    shuts down while the thread is still inside the node.
+    """
+
+    _END = object()
+    _TIMEOUT = 0.1
+
+    def __init__(self, node):
+        """Start reading events from the given node."""
+        self._events = queue.Queue()
+        self._error = None
+        self._finishing = threading.Event()
+        self._thread = threading.Thread(
+            target=self._read, args=(node,), name="event-reader", daemon=True
+        )
+        self._thread.start()
+
+    def __iter__(self):
+        """Yield the read events until the node has no more events."""
+        while True:
+            event = self._events.get()
+            if event is self._END:
+                break
+            yield event
+        if self._error is not None:
+            raise self._error
+
+    def finish(self):
+        """Stop reading events and wait for the thread to end."""
+        self._finishing.set()
+        self._thread.join()
+
+    def _read(self, node):
+        try:
+            while not self._finishing.is_set():
+                # Wait with a timeout to check _finishing regularly. This
+                # returns an ERROR event on timeout; it's ignored like any
+                # other non-INPUT event.
+                event = node.next(timeout=self._TIMEOUT)
+                if event is None:
+                    break
+                self._events.put(event)
+        except BaseException as error:
+            self._error = error
+        finally:
+            self._events.put(self._END)
+
+
 def _collect_dynamic_metadata(metadata, settings, node):
     metadata["operation_type"] = settings.operation_type
     if settings.operation_type == "teleop":
@@ -634,6 +692,18 @@ def main(args=None):
             metadata = yaml.safe_load(f) or {}
     _collect_dynamic_metadata(metadata, settings, node)
     dataset_writer = DatasetWriter(settings.dataset_dir, metadata)
+    event_reader = EventReader(node)
+    try:
+        _record_events(event_reader, dataset_writer, node)
+    finally:
+        event_reader.finish()
+
+
+def _record_events(event_reader, dataset_writer, node):
+    """Record events read by event_reader until they end or quit is received.
+
+    ``node`` sends the command results.
+    """
     episode = None
     episode_writer = None
     last_action_timestamps = {}
@@ -641,7 +711,7 @@ def main(args=None):
     # shared with the observer (see source_time.py).
     source_time = SourceTime()
 
-    for event in node:
+    for event in event_reader:
         if event["type"] != "INPUT":
             continue
 

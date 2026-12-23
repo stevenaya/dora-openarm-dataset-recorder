@@ -95,10 +95,10 @@ def test_bad_settings_stop_the_node_before_it_starts(
 
 class FakeNode:
     def __init__(self, events):
-        self.events = events
+        self.events = iter(events)
 
-    def __iter__(self):
-        return iter(self.events)
+    def next(self, timeout=None):
+        return next(self.events, None)
 
     def dataflow_descriptor(self):
         return {"nodes": []}
