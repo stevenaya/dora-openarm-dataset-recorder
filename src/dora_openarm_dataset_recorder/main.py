@@ -64,6 +64,24 @@ def move_to_orphaned(dataset_directory, path):
     return destination
 
 
+# The fields of an action or an observation: those of the arm node's state,
+# the pose of an end effector, and the one value of any other device. A field
+# with another name is not recorded; a table input holds whatever it is sent.
+STATE_FIELDS = frozenset(
+    {
+        "qpos",
+        "qvel",
+        "qtorque",
+        "tmos",
+        "trotor",
+        "motor_status",
+        "bus",
+        "pose",
+        "value",
+    }
+)
+
+
 def state_output(input_id):
     """Return where a state input is written and how its bare arrays are named.
 
@@ -764,7 +782,14 @@ def _record(event, arm_time, writer, source_time):
     ):
         value = value.field("new_position")
     writer.write_row(
-        path, event_id, value, metadata, timestamp=timestamp, bare=bare, float32=True
+        path,
+        event_id,
+        value,
+        metadata,
+        timestamp=timestamp,
+        bare=bare,
+        float32=True,
+        only=STATE_FIELDS,
     )
 
 

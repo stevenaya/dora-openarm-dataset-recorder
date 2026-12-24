@@ -243,6 +243,24 @@ def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
     ]
 
 
+def test_an_action_or_observation_holds_the_state_fields_and_no_other(run_events):
+    """A field with another name is left out there, and kept by a table input."""
+    sample = {"pose": [0.5] * 8, "controller": "right", "qpos": [0.25]}
+    events = [
+        command("start"),
+        message("vr_right_action", sample, timestamp=10),
+        message("table_vr_right", sample, timestamp=10),
+        command("success"),
+    ]
+    episode = run_events(events) / "0"
+
+    action = pq.read_table(episode / "action/vr/right.parquet")
+    assert action.column_names == ["timestamp", "pose", "qpos", "metadata"]
+    assert action["pose"].to_pylist() == [sample["pose"]]
+    table = pq.read_table(episode / "tables/vr_right.parquet")
+    assert table.column_names == ["pose", "controller", "qpos", "metadata"]
+
+
 def test_only_messages_of_the_open_episode_are_recorded(run_events):
     events = [
         message("table_receipts", {"id": "before"}, episode_attempt_id="attempt-1"),

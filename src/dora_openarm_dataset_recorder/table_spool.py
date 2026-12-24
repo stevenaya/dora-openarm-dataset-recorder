@@ -67,17 +67,23 @@ class TableSpool:
         self.batches = 0
         # The type each message type is stored as, once its columns are checked.
         self._stored = {}
+        # The fields kept of each message type, where only some are taken.
+        self._kept = {}
 
-    def append(self, value, metadata, *, timestamp=None, bare=None, float32=False):
+    def append(
+        self, value, metadata, *, timestamp=None, bare=None, float32=False, only=None
+    ):
         """Stage one message as one row.
 
         The message is one struct; where ``bare`` names a column, an array
         that is not a struct is taken as the one value of that column. With
         ``float32``, the floating-point values of the message are stored as
         float32 whatever the sender's precision; its metadata is not changed.
+        With ``only``, the fields of the message that it does not name are
+        left out.
         """
         if isinstance(value, pa.StructArray) and len(value) == 1:
-            row = value
+            row = value if only is None else self._only(value, only)
         elif bare is not None and not isinstance(value, pa.StructArray):
             row = pa.StructArray.from_arrays(
                 [pa.ListArray.from_arrays(pa.array([0, len(value)]), value)], [bare]
@@ -101,6 +107,22 @@ class TableSpool:
         self.metadata.append(dict(metadata))
         if len(self.rows) >= self.BATCH_ROWS:
             self.flush()
+
+    def _only(self, row, names):
+        """Return the message with the fields that ``names`` holds, and no other."""
+        kept = self._kept.get(row.type)
+        if kept is None:
+            kept = self._kept[row.type] = [
+                field.name for field in row.type if field.name in names
+            ]
+            left_out = [field.name for field in row.type if field.name not in names]
+            if left_out:
+                print(f"{self.name}: not recorded: {', '.join(left_out)}", flush=True)
+        if len(kept) == row.type.num_fields:
+            return row
+        return pa.StructArray.from_arrays(
+            [row.field(name) for name in kept], kept, mask=pa.array([False])
+        )
 
     def _columns(self, type, float32):
         """Return the type a message type is stored as, its columns now known."""

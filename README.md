@@ -63,7 +63,10 @@ what the messages carried:
 
 1. `timestamp`, in action and observation tables only (see Timestamps).
 2. The fields of the message, each with its Arrow type. A message is one
-   struct. For an action or observation input, an array that is not a struct
+   struct. A table input holds every field. An action or observation input
+   holds the fields with these names and leaves out any other, naming it once
+   in the log: `qpos`, `qvel`, `qtorque`, `tmos`, `trotor`, `motor_status`,
+   `bus`, `pose` and `value`. For such an input, an array that is not a struct
    is one column: `qpos` for an arm, `value` for any other; and the
    floating-point values of the message are stored as `float32`, whatever the
    sender's precision.
@@ -91,7 +94,7 @@ An arm action table samples the arm driver's latest dispatched command once
 per state request, so it does not hold every command (see
 [the architecture notes](docs/recorder-architecture.md), section 8.1).
 
-Dataset format 0.7.0 holds every field and every metadata entry; up to 0.6.0
+Dataset format 0.7.0 holds these fields and every metadata entry; up to 0.6.0
 an arm table held only `qpos`, `qvel`, `qtorque` and `pose`, and an arm action
 table the two chunk ids as columns of their own.
 
