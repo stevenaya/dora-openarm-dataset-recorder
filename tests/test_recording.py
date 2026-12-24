@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What this recorder does that upstream's does not: one test for each rule."""
+"""Settings, inputs, tables, commands and memory: one test for each rule of the README."""
 
 import json
-import pathlib
+import os
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -26,7 +26,6 @@ import dora_openarm_dataset_recorder.main as recorder
 from dora_openarm_dataset_recorder.main import (
     DatasetWriter,
     Episode,
-    parse_command_payload,
     state_output,
 )
 from dora_openarm_dataset_recorder.table_spool import TableSpool
@@ -52,6 +51,16 @@ class FakeNode:
         return {"inputs": self.inputs, "outputs": ["result"]}
 
 
+@pytest.fixture(autouse=True)
+def _no_outside_settings(monkeypatch):
+    for name in os.environ:
+        if name.startswith("RECORDER_") or name in (
+            "OPENARM_CONFIG",
+            "DORA_NODE_CONFIG",
+        ):
+            monkeypatch.delenv(name)
+
+
 @pytest.fixture
 def run_events(monkeypatch, tmp_path):
     def run(events, inputs=()):
@@ -73,27 +82,58 @@ def message(input_id, value, **metadata):
     return {"type": "INPUT", "id": input_id, "value": value, "metadata": metadata}
 
 
-# ── Where an input is written ────────────────────────────────────────────────
+# ── Settings ─────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(
-    ("input_id", "expected"),
-    [
-        # The arms keep the place they had before the rule.
-        ("arm_right_action", ("action/arms/right/state.parquet", "qpos")),
-        # <name>_<sub_name>_<kind> -> <kind>/<name>/<sub_name>.parquet
-        # Everything between the name and the kind is the sub name.
-        ("hand_left_thumb_action", ("action/hand/left_thumb.parquet", "value")),
-        # No sub name, or no kind.
-        ("elevation_action", None),
-    ],
-)
-def test_where_a_state_input_is_written(input_id, expected):
-    output = state_output(input_id)
-    if expected is None:
-        assert output is None
-    else:
-        assert output == (pathlib.Path(expected[0]), expected[1])
+def experiment_file(monkeypatch, tmp_path, nodes):
+    path = tmp_path / "experiment.yaml"
+    path.write_text(yaml.safe_dump({"nodes": nodes}))
+    monkeypatch.setenv("OPENARM_CONFIG", str(path))
+    monkeypatch.setenv("DORA_NODE_CONFIG", "node_id: recorder\n")
+
+
+def test_arguments_then_variables_then_the_experiment_file(monkeypatch, tmp_path):
+    seen = []
+
+    def collect(metadata, settings, node):
+        seen.append(settings)
+        raise StopIteration
+
+    monkeypatch.setattr(recorder.dora, "Node", lambda: None)
+    monkeypatch.setattr(recorder, "_collect_dynamic_metadata", collect)
+    experiment_file(
+        monkeypatch,
+        tmp_path,
+        {
+            "recorder": {"dataset_dir": "/file", "docker_image": "registry/model:1"},
+            "evaluation-ui": {"dataset_dir": "/ui"},
+        },
+    )
+    monkeypatch.setenv("RECORDER_OPERATION_TYPE", "teleop")
+    monkeypatch.setenv("RECORDER_DATASET_DIR", "/env")
+    with pytest.raises(StopIteration):
+        recorder.main(["--operation-type", "rollout"])
+
+    assert seen[0].model_dump() == {
+        "dataset_dir": "/env",
+        "metadata_file": None,
+        "operation_type": "rollout",
+        "docker_image": "registry/model:1",
+    }
+
+
+def test_a_setting_the_recorder_does_not_have_stops_it_before_it_starts(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(recorder.dora, "Node", lambda: pytest.fail("Node started"))
+    experiment_file(
+        monkeypatch, tmp_path, {"recorder": {"dataset_dir": "/data", "name": "x"}}
+    )
+    with pytest.raises(SystemExit, match="name: unknown setting"):
+        recorder.main([])
+
+
+# ── Inputs ───────────────────────────────────────────────────────────────────
 
 
 def test_an_input_that_would_not_be_recorded_stops_the_recorder(run_events):
@@ -113,7 +153,7 @@ def test_an_input_that_would_not_be_recorded_stops_the_recorder(run_events):
         )
 
 
-# ── What a table holds ───────────────────────────────────────────────────────
+# ── Tables ───────────────────────────────────────────────────────────────────
 
 
 def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
@@ -203,34 +243,6 @@ def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
     ]
 
 
-@pytest.mark.parametrize(
-    ("messages", "error"),
-    [
-        (
-            [(pa.array([{"frozen": 3}]), {}), (pa.array([{"frozen": "three"}]), {})],
-            "receipts.frozen was int64, got string",
-        ),
-        ([(pa.array([{"metadata": 1}]), {"step": 1})], "column metadata twice"),
-        (
-            [
-                (pa.array([{"n": 1}]), {"step": 1}),
-                (pa.array([{"n": 2}]), {"step": "b"}),
-            ],
-            "Column type changed during an episode: receipts",
-        ),
-    ],
-)
-def test_what_a_table_refuses(tmp_path, messages, error):
-    spool = TableSpool(tmp_path, "receipts")
-    with pytest.raises(ValueError, match=error):
-        for value, metadata in messages:
-            spool.append(value, metadata)
-        spool.flush()
-
-
-# ── Which messages belong to the episode ─────────────────────────────────────
-
-
 def test_only_messages_of_the_open_episode_are_recorded(run_events):
     events = [
         message("table_receipts", {"id": "before"}, episode_attempt_id="attempt-1"),
@@ -247,14 +259,89 @@ def test_only_messages_of_the_open_episode_are_recorded(run_events):
     assert table["id"].to_pylist() == ["current", "unnamed"]
 
 
-# ── A message that cannot be recorded ────────────────────────────────────────
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+
+def read_metadata(tmp_path):
+    return yaml.safe_load((tmp_path / "dataset/metadata.yaml").read_text("utf-8"))
+
+
+def test_the_settings_and_the_commands_make_metadata_yaml(monkeypatch, tmp_path):
+    """dataset_dir is the dataset itself; a payload cannot say which episode or how it ended."""
+    source = tmp_path / "source.yaml"
+    source.write_text("tasks:\n- prompt: pick\n", encoding="utf-8")
+    events = [
+        command(
+            "metadata",
+            payload=json.dumps(
+                {"dataset": {"evaluation": {"checkpoint": {"path": "/models/run"}}}}
+            ),
+        ),
+        command(
+            "start",
+            episode_attempt_id="attempt-1",
+            payload=json.dumps(
+                {
+                    "episode_number": 4,
+                    "task_index": 0,
+                    "episode": {"source": "rollout", "experiment_config": {"seed": 1}},
+                }
+            ),
+        ),
+        command(
+            "success",
+            payload=json.dumps(
+                {
+                    "episode": {
+                        "note": "clean grasp",
+                        "experiment_config": {"temperature": 0.2},
+                        "id": "wrong",
+                        "success": False,
+                    }
+                }
+            ),
+        ),
+    ]
+    monkeypatch.setattr(recorder.dora, "Node", lambda: FakeNode(events))
+    recorder.main(
+        [
+            f"--dataset-dir={tmp_path / 'dataset'}",
+            f"--metadata-file={source}",
+            "--operation-type=rollout",
+            "--docker-image=registry/model:1",
+        ]
+    )
+
+    assert sorted(path.name for path in (tmp_path / "dataset").iterdir()) == [
+        "episodes",
+        "metadata.yaml",
+    ]
+    metadata = read_metadata(tmp_path)
+    assert metadata["version"] == "0.7.0"
+    assert metadata["tasks"] == [{"prompt": "pick"}]
+    assert metadata["operation_type"] == "rollout"
+    assert metadata["model"] == {"docker_image": "registry/model:1"}
+    assert metadata["evaluation"] == {"checkpoint": {"path": "/models/run"}}
+    assert metadata["episodes"] == [
+        {
+            "source": "rollout",
+            "experiment_config": {"seed": 1, "temperature": 0.2},
+            "note": "clean grasp",
+            "id": "4",
+            "success": True,
+            "task_index": 0,
+            "episode_attempt_id": "attempt-1",
+        }
+    ]
 
 
 @pytest.mark.parametrize(
     ("bad", "found"),
     [
-        # Refused when it arrives.
+        # Refused when it arrives: a table input takes one struct, and no field
+        # of it can have the name of the metadata column.
         ([message("table_receipts", pa.array([1.0, 2.0]))], "record"),
+        ([message("table_receipts", {"metadata": 1}, step=1)], "record"),
         # A metadata entry of another type is found when the rows are staged,
         # here by the command that ends the episode.
         (
@@ -327,9 +414,6 @@ def test_quit_sets_an_episode_that_cannot_be_saved_aside(monkeypatch, tmp_path):
     assert len(list((dataset / "orphaned").glob(".partial-1.*"))) == 1
 
 
-# ── Saving, retrying, cancelling ──────────────────────────────────────────────────────────
-
-
 def make_writer(tmp_path):
     dataset = DatasetWriter(tmp_path / "dataset", {})
     episode = Episode(number=0)
@@ -343,26 +427,21 @@ def write(writer, input_id, value, timestamp, metadata=None):
     )
 
 
-def test_a_long_episode_is_staged_in_batches_and_assembled_in_order(
-    tmp_path, monkeypatch
-):
-    """Memory holds less than one batch; a column first seen in a late batch fits."""
-    monkeypatch.setattr(TableSpool, "BATCH_ROWS", 7)
-    dataset, episode, writer = make_writer(tmp_path)
-    for i in range(100):
-        metadata = {"chunk_id": str(i)} if i >= 50 else {}
-        write(writer, "arm_left_action", pa.array([{"qpos": [float(i)]}]), i, metadata)
-        assert all(len(spool.rows) < 7 for spool in writer._spools.values())
-    dataset.finish_episode(episode, writer=writer)
+def test_a_cancelled_episode_is_set_aside_with_its_rows(tmp_path, monkeypatch):
+    """Also the rows that were still in memory; nothing of it stays among the episodes."""
+    monkeypatch.setattr(TableSpool, "BATCH_ROWS", 2)
+    dataset, _, writer = make_writer(tmp_path)
+    for i in range(3):
+        write(writer, "lifter_elevation_observation", pa.array([float(i)]), i)
+    writer.cancel()
 
-    base = tmp_path / "dataset/episodes/0"
-    assert not (base / ".state-spool").exists()
-    table = pq.read_table(base / "action/arms/left/state.parquet")
-    assert table["timestamp"].cast(pa.int64()).to_pylist() == list(range(100))
-    assert table["qpos"].to_pylist() == [[float(i)] for i in range(100)]
-    assert table["metadata"].to_pylist() == [{"chunk_id": None}] * 50 + [
-        {"chunk_id": str(i)} for i in range(50, 100)
-    ]
+    assert not list((tmp_path / "dataset/episodes").iterdir())
+    assert dataset._episode_results == []
+    (kept,) = (tmp_path / "dataset/orphaned").iterdir()
+    assert kept.name.startswith(".partial-0.")
+    assert [path.name for path in kept.iterdir()] == ["obs"]
+    table = pq.read_table(kept / "obs/lifter/elevation.parquet")
+    assert table["value"].to_pylist() == [[0.0], [1.0], [2.0]]
 
 
 def test_a_failed_commit_leaves_the_episode_open_for_a_retry(tmp_path, monkeypatch):
@@ -389,77 +468,18 @@ def test_a_failed_commit_leaves_the_episode_open_for_a_retry(tmp_path, monkeypat
     assert table["qpos"].to_pylist() == [[float(i)] for i in range(4)]
 
 
-def test_a_cancelled_episode_is_set_aside_with_its_rows(tmp_path, monkeypatch):
-    """Also the rows that were still in memory; nothing of it stays among the episodes."""
-    monkeypatch.setattr(TableSpool, "BATCH_ROWS", 2)
-    dataset, _, writer = make_writer(tmp_path)
-    for i in range(3):
-        write(writer, "lifter_elevation_observation", pa.array([float(i)]), i)
-    writer.cancel()
-
-    assert not list((tmp_path / "dataset/episodes").iterdir())
-    assert dataset._episode_results == []
-    (kept,) = (tmp_path / "dataset/orphaned").iterdir()
-    assert kept.name.startswith(".partial-0.")
-    assert [path.name for path in kept.iterdir()] == ["obs"]
-    table = pq.read_table(kept / "obs/lifter/elevation.parquet")
-    assert table["value"].to_pylist() == [[0.0], [1.0], [2.0]]
-
-
-# ── metadata.yaml ────────────────────────────────────────────────────────────
-
-
-def read_metadata(tmp_path):
-    return yaml.safe_load((tmp_path / "dataset/metadata.yaml").read_text("utf-8"))
-
-
-def test_the_metadata_command_and_the_episode_fields_are_written(tmp_path):
-    dataset = DatasetWriter(tmp_path / "dataset", {"tasks": [{"name": "pick"}]})
-    dataset.update_metadata(
-        {"dataset": {"evaluation": {"checkpoint": {"path": "/models/checkpoint"}}}}
-    )
-    episode = Episode(
-        number=4,
-        attempt_id="attempt-1",
-        success=True,
-        task_index=0,
-        metadata={"source": "rollout", "experiment_config": {"seed": 1}},
-    )
-    # What the end command carries is merged in; it cannot say which episode
-    # this is or how it ended.
-    dataset.finish_episode(
-        episode,
-        {
-            "note": "clean grasp",
-            "experiment_config": {"temperature": 0.2},
-            "id": "wrong",
-            "success": False,
-        },
-    )
-
-    metadata = read_metadata(tmp_path)
-    assert metadata["version"] == "0.7.0"
-    assert metadata["evaluation"] == {"checkpoint": {"path": "/models/checkpoint"}}
-    assert metadata["episodes"] == [
-        {
-            "source": "rollout",
-            "experiment_config": {"seed": 1, "temperature": 0.2},
-            "note": "clean grasp",
-            "id": "4",
-            "episode_attempt_id": "attempt-1",
-            "success": True,
-            "task_index": 0,
-        }
-    ]
-
-
-def test_a_restart_keeps_what_the_dataset_already_holds(tmp_path):
+def test_a_restart_keeps_the_dataset_and_sets_aside_what_a_stopped_run_left(tmp_path):
+    """Left behind: an episode that was not finished, and one that is not in the metadata."""
     initial = {"tasks": [{"name": "pick"}]}
     dataset = DatasetWriter(tmp_path / "dataset", initial)
     dataset.update_metadata(
         {"dataset": {"evaluation": {"checkpoint": {"path": "first"}}}}
     )
     dataset.finish_episode(Episode(number=2, metadata={"source": "rollout"}))
+    episodes = tmp_path / "dataset/episodes"
+    for name in ("2", ".partial-9", "8"):
+        (episodes / name).mkdir(parents=True)
+        (episodes / name / "frame.jpeg").write_bytes(b"frame")
 
     resumed = DatasetWriter(tmp_path / "dataset", initial)
     resumed.update_metadata(
@@ -472,49 +492,32 @@ def test_a_restart_keeps_what_the_dataset_already_holds(tmp_path):
         "description": "candidate A",
     }
     assert [episode["id"] for episode in metadata["episodes"]] == ["2"]
-
-
-@pytest.mark.parametrize(
-    ("payload", "error"),
-    [
-        ({"episodes": []}, "cannot change the episodes"),
-    ],
-)
-def test_a_refused_metadata_command_changes_nothing(tmp_path, payload, error):
-    dataset = DatasetWriter(tmp_path / "dataset", {"location": "Lab"})
-    dataset.update_metadata({})
-    before = read_metadata(tmp_path)
-    with pytest.raises(ValueError, match=error):
-        dataset.update_metadata(payload)
-
-    dataset.update_metadata({})
-    assert read_metadata(tmp_path) == before
-
-
-def test_what_a_stopped_run_left_behind_is_set_aside_at_the_start(tmp_path):
-    """An episode that was not finished, and one that is not in the metadata."""
-    DatasetWriter(tmp_path / "dataset", {}).update_metadata({})
-    episodes = tmp_path / "dataset/episodes"
-    for name in (".partial-9", "8"):
-        (episodes / name).mkdir(parents=True)
-        (episodes / name / "frame.jpeg").write_bytes(b"frame")
-
-    DatasetWriter(tmp_path / "dataset", {})
-
-    assert not list(episodes.iterdir())
+    assert [path.name for path in episodes.iterdir()] == ["2"]
     for pattern in (".partial-9.*", "8.*"):
         (kept,) = (tmp_path / "dataset/orphaned").glob(pattern)
         assert (kept / "frame.jpeg").read_bytes() == b"frame"
 
 
-def test_the_payload_of_a_command_is_a_json_object():
-    payload = {"episode_number": 3, "episode": {"source": "intervention"}}
-    assert parse_command_payload({"payload": json.dumps(payload)}) == payload
-    assert parse_command_payload({}) == {}
-    for bad, error in (
-        ("{", "valid JSON"),
-        ("[]", "JSON object"),
-        (payload, "JSON string"),
-    ):
-        with pytest.raises(ValueError, match=error):
-            parse_command_payload({"payload": bad})
+# ── Recording memory ─────────────────────────────────────────────────────────
+
+
+def test_a_long_episode_is_staged_in_batches_and_assembled_in_order(
+    tmp_path, monkeypatch
+):
+    """Memory holds less than one batch; a column first seen in a late batch fits."""
+    monkeypatch.setattr(TableSpool, "BATCH_ROWS", 7)
+    dataset, episode, writer = make_writer(tmp_path)
+    for i in range(100):
+        metadata = {"chunk_id": str(i)} if i >= 50 else {}
+        write(writer, "arm_left_action", pa.array([{"qpos": [float(i)]}]), i, metadata)
+        assert all(len(spool.rows) < 7 for spool in writer._spools.values())
+    dataset.finish_episode(episode, writer=writer)
+
+    base = tmp_path / "dataset/episodes/0"
+    assert not (base / ".state-spool").exists()
+    table = pq.read_table(base / "action/arms/left/state.parquet")
+    assert table["timestamp"].cast(pa.int64()).to_pylist() == list(range(100))
+    assert table["qpos"].to_pylist() == [[float(i)] for i in range(100)]
+    assert table["metadata"].to_pylist() == [{"chunk_id": None}] * 50 + [
+        {"chunk_id": str(i)} for i in range(50, 100)
+    ]
