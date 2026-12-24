@@ -342,6 +342,14 @@ def test_the_settings_and_the_commands_make_metadata_yaml(monkeypatch, tmp_path)
         # of it can have the name of the metadata column.
         ([message("table_receipts", pa.array([1.0, 2.0]))], "record"),
         ([message("table_receipts", {"metadata": 1}, step=1)], "record"),
+        # A column keeps the type its first message gave it.
+        (
+            [
+                message("table_receipts", {"id": "x"}),
+                message("table_receipts", {"id": 1}),
+            ],
+            "record",
+        ),
         # A metadata entry of another type is found when the rows are staged,
         # here by the command that ends the episode.
         (

@@ -1,5 +1,6 @@
 """Tables whose columns come from the messages, staged on disk until an episode is committed."""
 
+import itertools
 import os
 
 import pyarrow as pa
@@ -7,6 +8,10 @@ import pyarrow.parquet as pq
 
 # The column that holds the metadata of the message, one entry for each key.
 METADATA_COLUMN = "metadata"
+
+
+# The index of the one row of a message.
+_FIRST = pa.array([0])
 
 
 class BadMessage(ValueError):
@@ -40,6 +45,10 @@ class TableSpool:
     of its metadata. A column or a metadata entry that a row lacks is null in
     that row; one that first appears later is null in the earlier rows. A
     column or a metadata entry whose type changes is an error.
+
+    A staged row is the Arrow data of its message, copied out of it. Rows of
+    Python objects would be converted twice, and those of a table with long
+    rows are so many objects that collecting garbage stops the process.
     """
 
     BATCH_ROWS = 512
@@ -50,8 +59,14 @@ class TableSpool:
         self.name = name
         self.fields = {}
         self.metadata_fields = {}
+        # Whether the rows have the timestamp column, which is not a field.
+        self.timestamped = False
         self.rows = []
+        self.timestamps = []
+        self.metadata = []
         self.batches = 0
+        # The type each message type is stored as, once its columns are checked.
+        self._stored = {}
 
     def append(self, value, metadata, *, timestamp=None, bare=None, float32=False):
         """Stage one message as one row.
@@ -61,58 +76,63 @@ class TableSpool:
         ``float32``, the floating-point values of the message are stored as
         float32 whatever the sender's precision; its metadata is not changed.
         """
-        narrow = as_float32 if float32 else (lambda type: type)
-        row = {}
-        if timestamp is not None:
-            self._add(row, "timestamp", timestamp, pa.timestamp("ns"))
-        # as_py() and to_pylist() copy; an Arrow slice would retain the Dora
-        # message and prevent the transport allocation being reused.
         if isinstance(value, pa.StructArray) and len(value) == 1:
-            entries = value[0].as_py()
-            for field in value.type:
-                self._add(row, field.name, entries[field.name], narrow(field.type))
+            row = value
         elif bare is not None and not isinstance(value, pa.StructArray):
-            self._add(row, bare, value.to_pylist(), narrow(pa.list_(value.type)))
+            row = pa.StructArray.from_arrays(
+                [pa.ListArray.from_arrays(pa.array([0, len(value)]), value)], [bare]
+            )
         else:
             raise BadMessage(
                 f"{self.name} takes one struct per message, got {value.type} "
                 f"with {len(value)} rows"
             )
-        if METADATA_COLUMN in row:
-            raise BadMessage(f"{self.name} gives the column {METADATA_COLUMN} twice")
+        if timestamp is not None and not self.timestamped:
+            self.timestamped = True
+            self.fields = {"timestamp": pa.timestamp("ns"), **self.fields}
+        if row.type not in self._stored:
+            self._stored[row.type] = self._columns(row.type, float32)
         for key, entry in metadata.items():
-            self._note(self.metadata_fields, f"{METADATA_COLUMN}.{key}", key, entry)
-        row[METADATA_COLUMN] = dict(metadata)
-        self.rows.append(row)
+            self._note_metadata(key, entry)
+        # take() copies; a slice would retain the Dora message and prevent the
+        # transport allocation being reused.
+        self.rows.append(row.take(_FIRST))
+        self.timestamps.append(timestamp)
+        self.metadata.append(dict(metadata))
         if len(self.rows) >= self.BATCH_ROWS:
             self.flush()
 
-    def _add(self, row, name, entry, type):
-        if name in row:
-            raise BadMessage(f"{self.name} gives the column {name} twice")
-        row[name] = entry
-        self._note(self.fields, name, name, entry, type)
+    def _columns(self, type, float32):
+        """Return the type a message type is stored as, its columns now known."""
+        stored = as_float32(type) if float32 else type
+        for field in stored:
+            if field.name == METADATA_COLUMN or (
+                field.name == "timestamp" and self.timestamped
+            ):
+                raise BadMessage(f"{self.name} gives the column {field.name} twice")
+            known = self.fields.get(field.name)
+            # A null-typed column carries no type yet (the sender had only None).
+            if known is None or pa.types.is_null(known):
+                self.fields[field.name] = field.type
+            elif field.type != known and not pa.types.is_null(field.type):
+                raise BadMessage(
+                    f"Column type changed during an episode: {self.name}."
+                    f"{field.name} was {known}, got {field.type}"
+                )
+        return stored
 
-    def _note(self, fields, path, name, entry, type=None):
-        known = fields.get(name)
-        # A null-typed column carries no type yet (the sender had only None).
-        untyped = known is None or pa.types.is_null(known)
-        if type is None:
-            # A metadata entry: its first value gives its type, and flush()
-            # refuses a later value of another type.
-            if not untyped:
-                return
-            try:
-                type = pa.array([entry]).type
-            except pa.ArrowException as error:
-                raise BadMessage(f"{self.name} cannot hold {path}: {error}") from error
-        if untyped:
-            fields[name] = type
-        elif type != known and not pa.types.is_null(type):
+    def _note_metadata(self, key, entry):
+        # The first value of an entry gives its type, and flush() refuses a
+        # later value of another type.
+        known = self.metadata_fields.get(key)
+        if known is not None and not pa.types.is_null(known):
+            return
+        try:
+            self.metadata_fields[key] = pa.array([entry]).type
+        except pa.ArrowException as error:
             raise BadMessage(
-                f"Column type changed during an episode: {self.name}.{path} "
-                f"was {known}, got {type}"
-            )
+                f"{self.name} cannot hold {METADATA_COLUMN}.{key}: {error}"
+            ) from error
 
     def _schema(self):
         fields = list(self.fields.items())
@@ -130,7 +150,28 @@ class TableSpool:
         target = self.directory / f"{self.batches}.parquet"
         temporary = target.with_suffix(".tmp")
         try:
-            table = pa.Table.from_pylist(self.rows, schema=self._schema())
+            # Rows of one message type are one run of the batch; write_to()
+            # gives a batch the columns it lacks.
+            table = pa.concat_tables(
+                [
+                    pa.Table.from_struct_array(
+                        pa.concat_arrays(list(rows)).cast(self._stored[type])
+                    )
+                    for type, rows in itertools.groupby(self.rows, lambda row: row.type)
+                ],
+                promote_options="default",
+            )
+            if self.timestamped:
+                table = table.add_column(
+                    0, "timestamp", pa.array(self.timestamps, pa.timestamp("ns"))
+                )
+            if self.metadata_fields:
+                table = table.append_column(
+                    METADATA_COLUMN,
+                    pa.array(
+                        self.metadata, pa.struct(list(self.metadata_fields.items()))
+                    ),
+                )
         except (pa.ArrowException, TypeError) as error:
             raise BadMessage(
                 f"Column type changed during an episode: {self.name}: {error}"
@@ -139,6 +180,8 @@ class TableSpool:
         os.replace(temporary, target)
         self.batches += 1
         self.rows.clear()
+        self.timestamps.clear()
+        self.metadata.clear()
 
     def write_to(self, output_path):
         """Assemble the table one batch at a time, widened to all it came to hold.
