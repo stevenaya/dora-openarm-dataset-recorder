@@ -543,17 +543,18 @@ def _collect_dynamic_metadata(metadata, settings, node):
         "cameras": {},
     }
     frequency_detector = FrequencyDetector(node.dataflow_descriptor()["nodes"])
+    # Every action and observation input is listed, so that the metadata
+    # names the streams of the dataset; one whose rate the dataflow does not
+    # give has none.
     for name, input in node.node_config()["inputs"].items():
-        frequency = frequency_detector.detect(input)
-        if not frequency:
-            continue
-        if name.startswith("arm_"):
-            # arm_right_action -> right, action
-            side, type = name.split("_")[1:3]
-            if type == "observation":
-                type = "obs"
-            metadata["frequencies"][type]["arms"][side] = frequency
-        elif name.startswith("camera_"):
+        frequency = frequency_detector.detect(input) or None
+        output = state_output(name)
+        if output is not None:
+            # action/arms/right/state.parquet -> action, arms, right
+            # action/vr/right.parquet -> action, vr, right
+            type, device, part = output[0].with_suffix("").parts[:3]
+            metadata["frequencies"][type].setdefault(device, {})[part] = frequency
+        elif name.startswith("camera_") and frequency:
             # camera_wrist_right -> wrist_right
             camera_name = name.removeprefix("camera_")
             metadata["frequencies"]["cameras"][camera_name] = frequency

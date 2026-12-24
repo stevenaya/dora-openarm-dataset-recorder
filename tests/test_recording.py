@@ -153,6 +153,27 @@ def test_an_input_that_would_not_be_recorded_stops_the_recorder(run_events):
         )
 
 
+def test_the_metadata_lists_every_action_and_observation_input(run_events):
+    """Under frequencies, without a rate where the dataflow does not give one."""
+    inputs = [
+        "command",
+        "arm_right_action",
+        "vr_right_action",
+        "lifter_elevation_observation",
+        "table_receipts",
+    ]
+    episodes = run_events([command("start"), command("success")], inputs=inputs)
+    metadata = yaml.safe_load((episodes.parent / "metadata.yaml").read_text())
+    assert metadata["frequencies"]["action"] == {
+        "arms": {"right": None},
+        "vr": {"right": None},
+    }
+    assert metadata["frequencies"]["obs"] == {
+        "arms": {},
+        "lifter": {"elevation": None},
+    }
+
+
 # ── Tables ───────────────────────────────────────────────────────────────────
 
 

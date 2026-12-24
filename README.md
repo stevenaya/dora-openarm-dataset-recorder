@@ -56,6 +56,11 @@ other name stops the node at startup with an error naming it.
 up to `_action` or `_observation`: `lifter_elevation_action` is written to
 `action/lifter/elevation.parquet`.
 
+`metadata.yaml` lists every action and observation input under `frequencies`,
+as `frequencies.action.<name>.<sub_name>` or `frequencies.obs.<name>.<sub_name>`
+(`arms.<side>` for an arm), with its rate where the dataflow gives one and
+`null` otherwise.
+
 ## Tables
 
 Every Parquet file is a table with one row per message, and its columns are
