@@ -395,7 +395,7 @@ input event. It does not guarantee that a physical action had finished
 executing at that time.
 
 Table inputs have no `timestamp` column. Like every table they have
-`meta_timestamp`, the send time Dora attaches to the message (section 6.3).
+`metadata.timestamp`, the send time Dora attaches to the message (section 6.3).
 
 ### 6.2 Repeated Actions
 
@@ -404,7 +404,7 @@ Arm actions commonly come from `commanded_position` (physical arm) or
 on every state request, so the same command arrives again until the next one
 is dispatched. Every arrival is a row. The rows of one command have the same
 `timestamp`, its `dispatch_timestamp`, and differ in
-`meta_observation_timestamp`, the state request each answers; the action rows
+`metadata.observation_timestamp`, the state request each answers; the action rows
 therefore pair one to one with the observation rows of the same requests. A
 reader that wants each command once keeps the first row of each `timestamp`.
 
@@ -422,14 +422,16 @@ recorder does not choose the columns; they are what the messages carried:
    envelope around the final position. The floating-point values of an action
    or observation message are stored as `float32`, whatever the sender's
    precision; a `table_` input and the metadata keep theirs.
-3. One `meta_<key>` column for every entry of the event metadata. Dora itself
-   attaches `timestamp`, the send time, so every table has `meta_timestamp`.
+3. `metadata`, a struct with one entry for every key of the event metadata.
+   Dora itself attaches `timestamp`, the send time, so every table has
+   `metadata.timestamp`.
 
-- A column that first appears in a later message is null in the earlier rows.
-  A column missing from a message is null in that row. A null-typed column
-  (the sender had only `None`) takes its type from the first typed message.
-- A column whose type changes within an episode, or a field with the name of
-  a metadata column, is a message that cannot be recorded (section 11.3).
+- A column or a metadata entry that first appears in a later message is null
+  in the earlier rows; one missing from a message is null in that row. A
+  null-typed one (the sender had only `None`) takes its type from the first
+  typed message.
+- A column or a metadata entry whose type changes within an episode, or a
+  field named `metadata`, is a message that cannot be recorded (section 11.3).
 - Rows are staged in batches of 512 and assembled into the Parquet file at
   completion. No file is created for an input without messages.
 
@@ -463,8 +465,8 @@ The standard rollout dataflow connects two tables:
 
 Their columns are defined by the policy node and the actions executor. Rows of
 the two tables and the action rows are joined by the chunk id: `reply.chunk_id`
-in the request table, `chunk_id` in the receipt table, `meta_chunk_id` in the
-arm action tables.
+in the request table, `chunk_id` in the receipt table, `metadata.chunk_id` in
+the arm action tables.
 
 ### 6.5 KER Metadata
 
@@ -540,10 +542,10 @@ The columns are those of section 6.3. With the standard rollout dataflow:
 | --- | --- | --- |
 | `timestamp` | `timestamp[ns]` | When the driver dispatched the command |
 | `qpos` | `list<float32>` | Commanded joint positions |
-| `meta_chunk_id` | `string` | Policy chunk that produced this action; null under teleoperation |
-| `meta_blended_chunk_id` | `string` | Previous chunk, while the two are blended; otherwise null |
-| `meta_dispatch_timestamp` | `int64` | The time in `timestamp`, as the arm node gave it |
-| `meta_...` | | Every other metadata entry of the message |
+| `metadata.chunk_id` | `string` | Policy chunk that produced this action; null under teleoperation |
+| `metadata.blended_chunk_id` | `string` | Previous chunk, while the two are blended; otherwise null |
+| `metadata.dispatch_timestamp` | `int64` | The time in `timestamp`, as the arm node gave it |
+| `metadata...` | | Every other metadata entry of the message |
 
 An action file is a sample of the commands, not a log of every one. The arm
 driver publishes its latest dispatched command once per state request, so two
@@ -579,7 +581,7 @@ The inputs are `lifter_elevation_action` and `lifter_elevation_observation`.
 | --- | --- | --- |
 | `timestamp` | `timestamp[ns]` | Dora event timestamp |
 | `value` | `list<float32>` | Elevation value |
-| `meta_...` | | Every metadata entry of the message |
+| `metadata` | `struct` | Every metadata entry of the message |
 
 Any other `<name>_<sub_name>_action` or `<name>_<sub_name>_observation` input
 is written the same way to `action/<name>/<sub_name>.parquet` or
@@ -613,7 +615,7 @@ so they do not all need to remain in memory.
 Version 0.7.0 holds every field and every metadata entry of a message. Up to
 0.6.0 an arm table held only `qpos`, `qvel`, `qtorque` and `pose`, an arm
 action table held `chunk_id` and `blended_chunk_id`
-without the `meta_` prefix, and no table held any other metadata.
+as columns of their own, and no table held any other metadata.
 Version 0.6.0 replaces `policy/chunks.parquet` with `tables/`. Version 0.5.0
 added the nullable `chunk_id` and `blended_chunk_id` columns of arm action
 files and the optional `policy/chunks.parquet`.
@@ -624,7 +626,7 @@ contain:
 - 0.4.0 action files without chunk columns.
 - 0.5.0 episodes with `policy/chunks.parquet` and no `tables/`.
 - 0.6.0 episodes with `tables/` and no `policy/`.
-- 0.7.0 episodes with `meta_` columns.
+- 0.7.0 episodes with a `metadata` column.
 
 Downstream readers must materialize missing columns as null rather than assume
 that every Parquet file in one dataset has an identical physical schema. This

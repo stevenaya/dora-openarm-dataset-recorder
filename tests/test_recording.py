@@ -166,38 +166,40 @@ def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
         [
             ("timestamp", pa.timestamp("ns")),
             *state_type,
-            ("meta_timestamp", pa.int64()),
-            ("meta_start_epoch", pa.int64()),
+            (
+                "metadata",
+                pa.struct([("timestamp", pa.int64()), ("start_epoch", pa.int64())]),
+            ),
         ]
     )
     assert observations.drop_columns("timestamp").to_pylist() == [
-        {**state, "meta_timestamp": 10, "meta_start_epoch": 3}
+        {**state, "metadata": {"timestamp": 10, "start_epoch": 3}}
     ]
     actions = pq.read_table(episode / "action/arms/right/state.parquet")
-    assert actions.drop_columns(["timestamp", "qpos"]).to_pylist() == [
+    assert actions["metadata"].to_pylist() == [
         {
-            "meta_timestamp": 11,
-            "meta_chunk_id": "a",
-            "meta_blended_chunk_id": None,
-            "meta_row_timestamps_ns": None,
+            "timestamp": 11,
+            "chunk_id": "a",
+            "blended_chunk_id": None,
+            "row_timestamps_ns": None,
         },
         {
-            "meta_timestamp": 12,
-            "meta_chunk_id": "b",
-            "meta_blended_chunk_id": "a",
-            "meta_row_timestamps_ns": [12, 13],
+            "timestamp": 12,
+            "chunk_id": "b",
+            "blended_chunk_id": "a",
+            "row_timestamps_ns": [12, 13],
         },
     ]
     elevation = pq.read_table(episode / "obs/lifter/elevation.parquet")
     assert elevation.schema.field("value").type == pa.list_(pa.float32())
-    assert elevation.schema.field("meta_gain").type == pa.float64()
+    assert elevation.schema.field("metadata").type.field("gain").type == pa.float64()
     assert elevation.drop_columns("timestamp").to_pylist() == [
-        {"value": [0.75], "meta_timestamp": 13, "meta_gain": 0.5}
+        {"value": [0.75], "metadata": {"timestamp": 13, "gain": 0.5}}
     ]
     receipts = pq.read_table(episode / "tables/receipts.parquet")
     assert receipts.to_pylist() == [
-        {"status": "adopted", "meta_timestamp": 14, "reason": None},
-        {"status": "rejected", "meta_timestamp": None, "reason": "late"},
+        {"status": "adopted", "reason": None, "metadata": {"timestamp": 14}},
+        {"status": "rejected", "reason": "late", "metadata": {"timestamp": None}},
     ]
 
 
@@ -208,7 +210,14 @@ def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
             [(pa.array([{"frozen": 3}]), {}), (pa.array([{"frozen": "three"}]), {})],
             "receipts.frozen was int64, got string",
         ),
-        ([(pa.array([{"meta_step": 1}]), {"step": 1})], "column meta_step twice"),
+        ([(pa.array([{"metadata": 1}]), {"step": 1})], "column metadata twice"),
+        (
+            [
+                (pa.array([{"n": 1}]), {"step": 1}),
+                (pa.array([{"n": 2}]), {"step": "b"}),
+            ],
+            "Column type changed during an episode: receipts",
+        ),
     ],
 )
 def test_what_a_table_refuses(tmp_path, messages, error):
@@ -351,8 +360,8 @@ def test_a_long_episode_is_staged_in_batches_and_assembled_in_order(
     table = pq.read_table(base / "action/arms/left/state.parquet")
     assert table["timestamp"].cast(pa.int64()).to_pylist() == list(range(100))
     assert table["qpos"].to_pylist() == [[float(i)] for i in range(100)]
-    assert table["meta_chunk_id"].to_pylist() == [None] * 50 + [
-        str(i) for i in range(50, 100)
+    assert table["metadata"].to_pylist() == [{"chunk_id": None}] * 50 + [
+        {"chunk_id": str(i)} for i in range(50, 100)
     ]
 
 

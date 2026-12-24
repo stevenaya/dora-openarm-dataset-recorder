@@ -16,6 +16,7 @@ import datetime
 import math
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
@@ -165,7 +166,7 @@ def test_an_action_is_timed_by_its_dispatch_each_time_it_arrives(run_events):
         OBSERVATION_NS,
         OBSERVATION_NS + 1,
     ]
-    assert table["meta_observation_timestamp"].to_pylist() == [
+    assert pc.struct_field(table["metadata"], "observation_timestamp").to_pylist() == [
         MESSAGE_NS,
         MESSAGE_NS + 1,
         MESSAGE_NS + 2,

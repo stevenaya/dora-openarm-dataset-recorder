@@ -67,11 +67,13 @@ what the messages carried:
    is one column: `qpos` for an arm, `value` for any other; and the
    floating-point values of the message are stored as `float32`, whatever the
    sender's precision.
-3. One `meta_<key>` column for every entry of the message's Dora metadata,
-   among them `meta_timestamp`, the send time Dora attaches to every message.
+3. `metadata`, a struct with one entry for every key of the message's Dora
+   metadata, among them `timestamp`, the send time Dora attaches to every
+   message.
 
-A column that a message lacks is null in that row, and a column that first
-appears later is null in the earlier rows. A column whose type changes within
+A column or a metadata entry that a message lacks is null in that row, and one
+that first appears later is null in the earlier rows. A column or a metadata
+entry whose type changes within
 an episode, or a field with the name of a metadata column, is a message that
 cannot be recorded (see Commands).
 
@@ -82,8 +84,8 @@ Rollouts connect `table_policy_requests` and `table_executor_receipts`; a
 teleoperation dataflow connects no `table_` input and gets no `tables/` directory.
 The actions executor puts `chunk_id`, and `blended_chunk_id` while two chunks
 are blended, in the metadata of its commands; the arm node passes them on, so
-they are the `meta_chunk_id` and `meta_blended_chunk_id` columns of the arm
-action tables.
+they are `metadata.chunk_id` and `metadata.blended_chunk_id` in the arm action
+tables.
 
 An arm action table samples the arm driver's latest dispatched command once
 per state request, so it does not hold every command (see
@@ -91,7 +93,7 @@ per state request, so it does not hold every command (see
 
 Dataset format 0.7.0 holds every field and every metadata entry; up to 0.6.0
 an arm table held only `qpos`, `qvel`, `qtorque` and `pose`, and an arm action
-table the two chunk columns without the prefix.
+table the two chunk ids as columns of their own.
 
 ## Timestamps
 
@@ -112,7 +114,7 @@ start/cancel/completion do not reset it.
 Actions use `dispatch_timestamp` when present, otherwise `timestamp`. The arm
 node reports its last dispatched command on every state request, so the same
 command is a row each time it arrives, with the same `timestamp`;
-`meta_observation_timestamp` tells the rows apart.
+`metadata.observation_timestamp` tells the rows apart.
 Observations of anything but an arm use `timestamp`.
 
 ## Commands
