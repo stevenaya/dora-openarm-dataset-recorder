@@ -560,7 +560,7 @@ def _collect_dynamic_metadata(metadata, settings, node):
     # names the streams of the dataset; one whose rate the dataflow does not
     # give has none.
     for name, input in node.node_config()["inputs"].items():
-        frequency = frequency_detector.detect(input) or None
+        frequency = frequency_detector.detect(input)
         output = state_output(name)
         if output is not None:
             # action/arms/right/state.parquet -> action, arms, right

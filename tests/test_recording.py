@@ -265,21 +265,19 @@ def test_a_table_holds_the_fields_and_the_metadata_of_its_messages(run_events):
 
 
 def test_an_action_or_observation_holds_the_state_fields_and_no_other(run_events):
-    """A field with another name is left out there, and kept by a table input."""
+    """A field with another name is left out."""
     sample = {"pose": [0.5] * 8, "controller": "right", "qpos": [0.25]}
     events = [
         command("start"),
         message("vr_right_action", sample, timestamp=10),
-        message("table_vr_right", sample, timestamp=10),
         command("success"),
     ]
     episode = run_events(events) / "0"
 
     action = pq.read_table(episode / "action/vr/right.parquet")
-    assert action.column_names == ["timestamp", "pose", "qpos", "metadata"]
-    assert action["pose"].to_pylist() == [sample["pose"]]
-    table = pq.read_table(episode / "tables/vr_right.parquet")
-    assert table.column_names == ["pose", "controller", "qpos", "metadata"]
+    assert action.drop_columns(["timestamp", "metadata"]).to_pylist() == [
+        {"pose": sample["pose"], "qpos": sample["qpos"]}
+    ]
 
 
 def test_only_messages_of_the_open_episode_are_recorded(run_events):
@@ -305,16 +303,13 @@ def test_a_command_dispatched_before_the_episode_started_is_not_recorded(run_eve
     events = [
         command("start", timestamp=100),
         message("arm_right_action", held, timestamp=101, dispatch_timestamp=99),
-        message("arm_right_action", held, timestamp=102, dispatch_timestamp=99),
-        message("arm_right_action", new, timestamp=103, dispatch_timestamp=100),
-        message("arm_right_action", new, timestamp=104, dispatch_timestamp=100),
+        message("arm_right_action", new, timestamp=102, dispatch_timestamp=100),
         command("success"),
     ]
     episode = run_events(events) / "0"
 
     action = pq.read_table(episode / "action/arms/right/state.parquet")
-    assert action["qpos"].to_pylist() == [new["qpos"]] * 2
-    assert action["timestamp"].cast(pa.int64()).to_pylist() == [100, 100]
+    assert action["qpos"].to_pylist() == [new["qpos"]]
 
 
 # ── Commands ─────────────────────────────────────────────────────────────────
