@@ -23,11 +23,12 @@ authors = [{ name = "Enactic, Inc." }]
 description = "Dora node to record data as OpenArm dataset"
 license = { text = "Apache-2.0" }
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 
 dependencies = [
   "dora-rs >= 0.5.0",
   "numpy",
+  "pyarrow",
   "pydantic >= 2",
   "pydantic-settings[yaml] >= 2.14",
   "pyyaml >= 6.0",
