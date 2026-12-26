@@ -487,6 +487,12 @@ dora/timer/secs/1    -> 1.0
 An action or observation input whose path reaches no timer is listed with
 `null`: its messages are recorded all the same. Table inputs have no entry.
 
+The rate found is that of the node, given to each of its outputs. A node may
+send one output at each tick and another whenever something arrives, such as
+a frame from a device: the second is listed with the rate of the tick, which
+is not its own. The rows of a stream carry its times; the rate in
+`frequencies` is what the dataflow says.
+
 ### 6.4 Recording into an existing dataset
 
 When `dataset_dir` holds a `metadata.yaml`, the recorder goes on with it:
