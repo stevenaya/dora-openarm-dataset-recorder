@@ -41,6 +41,9 @@ class Episode:
 
     number: int = 0
     attempt_id: str | None = None
+    # When the command that started the episode was sent, Unix nanoseconds;
+    # None when the command does not tell.
+    started_at: int | None = None
     success: bool = False
     task_index: int = 0
     metadata: dict = field(default_factory=dict)
@@ -378,8 +381,18 @@ def _in_episode(episode, metadata):
     Nothing is recorded between episodes. A message that names an episode
     attempt must name the open one, so a late message of the previous episode
     is not mixed in; messages or episodes without an attempt ID are not compared.
+    A command that was dispatched before the episode started is not of the
+    episode either: an arm goes on reporting the command it holds until it
+    gets the next one.
     """
     if episode is None:
+        return False
+    dispatched = metadata.get("dispatch_timestamp")
+    if (
+        dispatched is not None
+        and episode.started_at is not None
+        and to_ns(dispatched) < episode.started_at
+    ):
         return False
     attempt = metadata.get("episode_attempt_id")
     return (
@@ -643,6 +656,8 @@ class Recording:
         episode.attempt_id = payload.get(
             "episode_attempt_id", metadata.get("episode_attempt_id")
         )
+        if "timestamp" in metadata:
+            episode.started_at = to_ns(metadata["timestamp"])
         episode.task_index = payload.get("task_index", metadata.get("task_index", 0))
         episode.metadata = payload.get("episode", {})
         if not isinstance(episode.metadata, dict):

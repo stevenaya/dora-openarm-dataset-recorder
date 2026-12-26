@@ -122,7 +122,10 @@ start/cancel/completion do not reset it.
 Actions use `dispatch_timestamp` when present, otherwise `timestamp`. The arm
 node reports its last dispatched command on every state request, so the same
 command is a row each time it arrives, with the same `timestamp`;
-`metadata.observation_timestamp` tells the rows apart.
+`metadata.observation_timestamp` tells the rows apart. A command that was
+dispatched before the episode started (before the `timestamp` of its `start`
+command) is not recorded: it is the command the arm still held, so an action
+table begins with the first command dispatched in the episode.
 Observations of anything but an arm use `timestamp`.
 
 ## Commands

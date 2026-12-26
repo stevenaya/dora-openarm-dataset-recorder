@@ -298,6 +298,25 @@ def test_only_messages_of_the_open_episode_are_recorded(run_events):
     assert table["id"].to_pylist() == ["current", "unnamed"]
 
 
+def test_a_command_dispatched_before_the_episode_started_is_not_recorded(run_events):
+    """The arm reports the command it holds until it gets the next one."""
+    held = {"qpos": [0.25]}
+    new = {"qpos": [0.5]}
+    events = [
+        command("start", timestamp=100),
+        message("arm_right_action", held, timestamp=101, dispatch_timestamp=99),
+        message("arm_right_action", held, timestamp=102, dispatch_timestamp=99),
+        message("arm_right_action", new, timestamp=103, dispatch_timestamp=100),
+        message("arm_right_action", new, timestamp=104, dispatch_timestamp=100),
+        command("success"),
+    ]
+    episode = run_events(events) / "0"
+
+    action = pq.read_table(episode / "action/arms/right/state.parquet")
+    assert action["qpos"].to_pylist() == [new["qpos"]] * 2
+    assert action["timestamp"].cast(pa.int64()).to_pylist() == [100, 100]
+
+
 # ── Commands ─────────────────────────────────────────────────────────────────
 
 

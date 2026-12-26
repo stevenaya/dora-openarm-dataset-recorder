@@ -408,6 +408,10 @@ is dispatched. Every arrival is a row. The rows of one command have the same
 therefore pair one to one with the observation rows of the same requests. A
 reader that wants each command once keeps the first row of each `timestamp`.
 
+The command an arm still holds when an episode starts was dispatched before
+it: its rows are not recorded, so the action table begins with the first
+command dispatched in the episode and has no rows for the requests before it.
+
 ### 6.3 What a Table Holds
 
 Every Parquet file of an episode is a table with one row per message. The
