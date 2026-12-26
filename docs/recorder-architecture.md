@@ -382,7 +382,7 @@ episode starts. A later observation without the selected field cannot be
 recorded (section 11.3). Arm actions use
 `dispatch_timestamp` when present, falling back to `timestamp` for legacy and
 MuJoCo outputs; so do the actions of any other device. Each camera locks `observation_timestamp` (when the camera
-driver took the frame) or `timestamp` on its first recorded frame, for itself
+driver took the frame) or `timestamp` on its first frame, for itself
 and for the entire process; a later frame without it cannot be recorded.
 Observations of anything but an arm use `timestamp`.
 
@@ -409,8 +409,10 @@ therefore pair one to one with the observation rows of the same requests. A
 reader that wants each command once keeps the first row of each `timestamp`.
 
 The command an arm still holds when an episode starts was dispatched before
-it: its rows are not recorded, so the action table begins with the first
-command dispatched in the episode and has no rows for the requests before it.
+it. Its rows are recorded like any other, as long as the arm reported them
+after the start (section 6.4): the action table then begins with rows whose
+`timestamp` is before the episode's `start_timestamp`, and the first row with
+a later `timestamp` is the first command dispatched in the episode.
 
 ### 6.3 What a Table Holds
 
@@ -445,10 +447,18 @@ One rule decides whether a data message is recorded, for every data input:
 
 ```text
 no episode is active                                   -> drop
+message observed before the start command was sent     -> drop
 message and episode both carry episode_attempt_id,
   and the two differ                                   -> drop
 otherwise                                              -> record
 ```
+
+A message is observed when the arm read the state, when the camera took the
+frame, or, for any other message, when it was sent (section 6.1). The start is
+the `timestamp` of the `start` command, written to `metadata.yaml` as the
+episode's `start_timestamp` in Unix nanoseconds, so every row of an episode
+was observed at or after it. A message or a `start` command without the time
+is not compared.
 
 Arm, lifter, and camera messages normally carry no attempt ID, so they belong
 to whichever episode is active when they arrive. A sender whose messages can
@@ -682,6 +692,7 @@ The recorder owns and enforces:
 - Root-level `episodes`.
 - Each episode's `id`, `success`, and `task_index`.
 - `episode_attempt_id` when present.
+- `start_timestamp` when the `start` command carries its send time.
 
 Callers own or provide:
 

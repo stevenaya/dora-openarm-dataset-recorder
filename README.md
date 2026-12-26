@@ -85,7 +85,12 @@ entry whose type changes within
 an episode, or a field with the name of a metadata column, is a message that
 cannot be recorded (see Commands).
 
-A data message is recorded only while an episode is active. If both the message and the
+A data message is recorded only while an episode is active. A message observed
+before the episode started is dropped, whenever it arrives: an arm observation
+by when the arm read it, a camera frame by when it was taken, any other message
+by when it was sent (see Timestamps), each against the `timestamp` of the
+`start` command, which `metadata.yaml` holds as the episode's
+`start_timestamp`, Unix nanoseconds. If both the message and the
 episode carry `episode_attempt_id` and the two differ, the message is dropped.
 
 Rollouts connect `table_policy_requests` and `table_executor_receipts`; a
@@ -110,9 +115,10 @@ The timestamp of camera frames and arm observations is computed by
 observer reports the same value as the source time of the samples it hands to
 the policy, so the two can be matched exactly.
 
-A camera's first recorded frame selects `observation_timestamp` (when the camera
+A camera's first frame selects `observation_timestamp` (when the camera
 driver took the frame, as `dora-openarm-camera` gives it) if present, otherwise
-`timestamp`, for that camera for the process lifetime.
+`timestamp`, for that camera for the process lifetime, even before recording
+starts.
 
 The first left/right arm observation selects `observation_timestamp` if present,
 otherwise `timestamp`, for both arms for the process lifetime, even before
@@ -122,10 +128,10 @@ start/cancel/completion do not reset it.
 Actions use `dispatch_timestamp` when present, otherwise `timestamp`. The arm
 node reports its last dispatched command on every state request, so the same
 command is a row each time it arrives, with the same `timestamp`;
-`metadata.observation_timestamp` tells the rows apart. A command that was
-dispatched before the episode started (before the `timestamp` of its `start`
-command) is not recorded: it is the command the arm still held, so an action
-table begins with the first command dispatched in the episode.
+`metadata.observation_timestamp` tells the rows apart. The command an arm
+still holds when an episode starts is recorded like any other, so an action
+table may begin with rows whose `timestamp` is before the episode's
+`start_timestamp`.
 Observations of anything but an arm use `timestamp`.
 
 ## Commands

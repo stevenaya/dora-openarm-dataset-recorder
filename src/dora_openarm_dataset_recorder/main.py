@@ -43,7 +43,7 @@ class Episode:
     attempt_id: str | None = None
     # When the command that started the episode was sent, Unix nanoseconds;
     # None when the command does not tell.
-    started_at: int | None = None
+    start_timestamp: int | None = None
     success: bool = False
     task_index: int = 0
     metadata: dict = field(default_factory=dict)
@@ -251,6 +251,8 @@ class DatasetWriter:
         )
         if episode.attempt_id is not None:
             result["episode_attempt_id"] = episode.attempt_id
+        if episode.start_timestamp is not None:
+            result["start_timestamp"] = episode.start_timestamp
         self._episode_results.append(result)
         try:
             if writer is not None:
@@ -375,23 +377,38 @@ def _metadata_mismatches(expected, existing, *, ignored=frozenset(), prefix=""):
     return mismatches
 
 
-def _in_episode(episode, metadata):
+def _sample_time(event, source_time):
+    """Return when what a data message tells was observed, Unix nanoseconds.
+
+    An arm observation and a camera frame have their source time (see
+    source_time.py); any other message has the time it was sent, and None
+    when it carries none.
+    """
+    event_id, metadata = event["id"], event["metadata"]
+    if event_id.startswith("arm_") and event_id.endswith("_observation"):
+        return source_time.joint_state(event_id, metadata)
+    if event_id.startswith("camera_"):
+        return source_time.camera(event_id, metadata)
+    timestamp = metadata.get("timestamp")
+    return None if timestamp is None else to_ns(timestamp)
+
+
+def _in_episode(episode, metadata, sample_time):
     """Whether a data message belongs to the open episode.
 
-    Nothing is recorded between episodes. A message that names an episode
-    attempt must name the open one, so a late message of the previous episode
-    is not mixed in; messages or episodes without an attempt ID are not compared.
-    A command that was dispatched before the episode started is not of the
-    episode either: an arm goes on reporting the command it holds until it
-    gets the next one.
+    Nothing is recorded between episodes. A message observed before the
+    episode started is not of the episode, whenever it arrives; a message or
+    an episode without the time is not compared. A message that names an
+    episode attempt must name the open one, so a late message of the previous
+    episode is not mixed in; messages or episodes without an attempt ID are
+    not compared.
     """
     if episode is None:
         return False
-    dispatched = metadata.get("dispatch_timestamp")
     if (
-        dispatched is not None
-        and episode.started_at is not None
-        and to_ns(dispatched) < episode.started_at
+        sample_time is not None
+        and episode.start_timestamp is not None
+        and sample_time < episode.start_timestamp
     ):
         return False
     attempt = metadata.get("episode_attempt_id")
@@ -657,7 +674,7 @@ class Recording:
             "episode_attempt_id", metadata.get("episode_attempt_id")
         )
         if "timestamp" in metadata:
-            episode.started_at = to_ns(metadata["timestamp"])
+            episode.start_timestamp = to_ns(metadata["timestamp"])
         episode.task_index = payload.get("task_index", metadata.get("task_index", 0))
         episode.metadata = payload.get("episode", {})
         if not isinstance(episode.metadata, dict):
@@ -689,8 +706,8 @@ def _record_events(event_reader, dataset_writer, node):
     ``node`` sends the command results.
     """
     recording = Recording(dataset_writer)
-    # Camera frames and arm observations take their timestamp from the rule
-    # shared with the observer (see source_time.py).
+    # Camera frames and arm observations take their time from the rule shared
+    # with the observer (see source_time.py).
     source_time = SourceTime()
 
     for event in event_reader:
@@ -723,22 +740,22 @@ def _record_events(event_reader, dataset_writer, node):
             dataset_writer.set_leader_ker_metadata(ker_metadata)
             continue
 
-        arm_time = arm_error = None
-        if event_id.startswith("arm_") and event_id.endswith("_observation"):
-            # Evaluated for every sample, also while not recording: the first
-            # one selects the timestamp field for the process lifetime.
-            try:
-                arm_time = source_time.joint_state(event_id, metadata)
-            except ValueError as error:
-                arm_error = error
+        # Evaluated for every message, also while not recording: the first
+        # sample of the arms and of each camera selects its timestamp field
+        # for the process lifetime.
+        sample_time = sample_error = None
+        try:
+            sample_time = _sample_time(event, source_time)
+        except ValueError as error:
+            sample_error = error
 
         episode = recording.episode
-        if not _in_episode(episode, metadata) or episode.error is not None:
+        if not _in_episode(episode, metadata, sample_time) or episode.error is not None:
             continue
         try:
-            if arm_error is not None:
-                raise arm_error
-            _record(event, arm_time, recording.writer, source_time)
+            if sample_error is not None:
+                raise sample_error
+            _record(event, sample_time, recording.writer)
         except Exception as error:
             # The episode is not saved, and the recorder goes on: the next
             # episode may be fine, and the sender of the commands is told.
@@ -756,8 +773,8 @@ def _unsaved(episode):
     )
 
 
-def _record(event, arm_time, writer, source_time):
-    """Write one data message into the open episode."""
+def _record(event, sample_time, writer):
+    """Write one data message, observed at ``sample_time``, into the open episode."""
     event_id, metadata = event["id"], event["metadata"]
 
     if event_id.startswith("table_"):
@@ -774,7 +791,7 @@ def _record(event, arm_time, writer, source_time):
         writer.write_camera_image(
             event_id.removeprefix("camera_"),
             event["value"],
-            source_time.camera(event_id, metadata),
+            sample_time,
             metadata["encoding"],
         )
         return
@@ -783,13 +800,14 @@ def _record(event, arm_time, writer, source_time):
     if output is None:
         return
     path, bare = output
-    timestamp = arm_time
-    is_action = event_id.endswith("_action")
+    # An action is timed by the dispatch of its command, which may be before
+    # the episode: the command the arm still holds when the episode starts.
+    if event_id.endswith("_action") and "dispatch_timestamp" in metadata:
+        timestamp = to_ns(metadata["dispatch_timestamp"])
+    else:
+        timestamp = sample_time
     if timestamp is None:
-        if is_action and "dispatch_timestamp" in metadata:
-            timestamp = to_ns(metadata["dispatch_timestamp"])
-        else:
-            timestamp = to_ns(metadata["timestamp"])
+        raise ValueError("the message has no timestamp")
     value = event["value"]
     if (
         event_id.startswith("arm_")

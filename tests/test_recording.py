@@ -296,20 +296,36 @@ def test_only_messages_of_the_open_episode_are_recorded(run_events):
     assert table["id"].to_pylist() == ["current", "unnamed"]
 
 
-def test_a_command_dispatched_before_the_episode_started_is_not_recorded(run_events):
-    """The arm reports the command it holds until it gets the next one."""
-    held = {"qpos": [0.25]}
-    new = {"qpos": [0.5]}
+def test_a_message_observed_before_the_episode_started_is_not_recorded(run_events):
+    """Whenever it arrives; the command an arm holds at the start is recorded."""
+    frame = pa.array([1], type=pa.uint8())
     events = [
         command("start", timestamp=100),
-        message("arm_right_action", held, timestamp=101, dispatch_timestamp=99),
-        message("arm_right_action", new, timestamp=102, dispatch_timestamp=100),
+        # Read by the arm, taken by the camera or sent before the start.
+        message("arm_right_observation", {"qpos": [0.1]}, observation_timestamp=99),
+        message("camera_head", frame, observation_timestamp=99, encoding="jpg"),
+        message("arm_right_action", {"qpos": [0.2]}, timestamp=99),
+        # At the start or after it.
+        message("arm_right_observation", {"qpos": [0.3]}, observation_timestamp=100),
+        message("camera_head", frame, observation_timestamp=100, encoding="jpg"),
+        # Reported after the start, the command the arm has held since before it.
+        message(
+            "arm_right_action", {"qpos": [0.4]}, timestamp=101, dispatch_timestamp=90
+        ),
         command("success"),
     ]
-    episode = run_events(events) / "0"
+    episodes = run_events(events)
 
-    action = pq.read_table(episode / "action/arms/right/state.parquet")
-    assert action["qpos"].to_pylist() == [new["qpos"]]
+    observation = pq.read_table(episodes / "0/obs/arms/right/state.parquet")
+    assert observation["qpos"].to_pylist() == [[pytest.approx(0.3)]]
+    assert [path.name for path in (episodes / "0/cameras/head").iterdir()] == [
+        "100.jpg"
+    ]
+    action = pq.read_table(episodes / "0/action/arms/right/state.parquet")
+    assert action["qpos"].to_pylist() == [[pytest.approx(0.4)]]
+    assert action["timestamp"].cast(pa.int64()).to_pylist() == [90]
+    metadata = yaml.safe_load((episodes.parent / "metadata.yaml").read_text())
+    assert metadata["episodes"][0]["start_timestamp"] == 100
 
 
 # ── Commands ─────────────────────────────────────────────────────────────────
